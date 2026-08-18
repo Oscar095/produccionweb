@@ -91,12 +91,26 @@ def _fin_del_dia(dt: datetime) -> datetime:
     return (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def _filtrar_maquina(q, columna, maquina_id: Optional[int], maquina_ids=None):
+    """
+    Aplica el filtro de máquina a una query. `maquina_id` filtra una sola máquina;
+    `maquina_ids` un conjunto (lo usa el filtro por ruta, que puede abarcar varias).
+    Un conjunto vacío no debe devolver "todo", sino nada.
+    """
+    if maquina_id is not None:
+        return q.filter(columna == maquina_id)
+    if maquina_ids is not None:
+        return q.filter(columna.in_(list(maquina_ids) or [-1]))
+    return q
+
+
 def _horas_parada_por_maquina(
     db: Session,
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
     dias_validos: Optional[dict[int, set[date]]] = None,
+    maquina_ids=None,
 ) -> dict[int, float]:
     """
     Horas hábiles (L-V) de parada por máquina dentro de [inicio, fin]. Cuenta
@@ -122,8 +136,7 @@ def _horas_parada_por_maquina(
         SolicitudMantenimiento.fecha >= inicio,
         SolicitudMantenimiento.fecha <= fin,
     )
-    if maquina_id is not None:
-        q = q.filter(SolicitudMantenimiento.row_maquina == maquina_id)
+    q = _filtrar_maquina(q, SolicitudMantenimiento.row_maquina, maquina_id, maquina_ids)
 
     out: dict[int, float] = {}
     for row_maquina, fecha_ini, fecha_fin, row_estado in q.all():
@@ -154,6 +167,7 @@ def _actividad_por_maquina(
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
+    maquina_ids=None,
 ) -> dict[int, tuple[int, float, set[date]]]:
     """
     Por cada máquina con registros en el período devuelve
@@ -170,8 +184,7 @@ def _actividad_por_maquina(
         RegistroProduccion.fecha >= inicio,
         RegistroProduccion.fecha <= fin,
     )
-    if maquina_id is not None:
-        q = q.filter(RegistroProduccion.maquina == maquina_id)
+    q = _filtrar_maquina(q, RegistroProduccion.maquina, maquina_id, maquina_ids)
 
     horas: dict[int, float] = {}
     fechas: dict[int, set[date]] = {}
@@ -199,6 +212,7 @@ def _maquinas_universo(
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
+    maquina_ids=None,
 ) -> list[Maquina]:
     """
     Universo de máquinas a evaluar: las que tuvieron actividad (registros de
@@ -209,18 +223,17 @@ def _maquinas_universo(
     if maquina_id is not None:
         return db.query(Maquina).filter(Maquina.Id == maquina_id).all()
 
-    ids_prod = {
-        mid for (mid,) in db.query(RegistroProduccion.maquina)
-        .filter(RegistroProduccion.fecha >= inicio, RegistroProduccion.fecha <= fin)
-        .distinct().all()
-        if mid is not None
-    }
-    ids_paradas = {
-        mid for (mid,) in db.query(SolicitudMantenimiento.row_maquina)
-        .filter(SolicitudMantenimiento.fecha >= inicio, SolicitudMantenimiento.fecha <= fin)
-        .distinct().all()
-        if mid is not None
-    }
+    q_prod = db.query(RegistroProduccion.maquina).filter(
+        RegistroProduccion.fecha >= inicio, RegistroProduccion.fecha <= fin
+    )
+    q_par = db.query(SolicitudMantenimiento.row_maquina).filter(
+        SolicitudMantenimiento.fecha >= inicio, SolicitudMantenimiento.fecha <= fin
+    )
+    q_prod = _filtrar_maquina(q_prod, RegistroProduccion.maquina, None, maquina_ids)
+    q_par = _filtrar_maquina(q_par, SolicitudMantenimiento.row_maquina, None, maquina_ids)
+
+    ids_prod = {mid for (mid,) in q_prod.distinct().all() if mid is not None}
+    ids_paradas = {mid for (mid,) in q_par.distinct().all() if mid is not None}
     ids = ids_prod | ids_paradas
     if not ids:
         return []
@@ -243,6 +256,7 @@ def compute_disponibilidad(
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
+    maquina_ids=None,
 ) -> Tuple[float, List[MaquinaAvailabilityOut], float, float]:
     """
     Disponibilidad = (horas_operativas − horas_parada) / horas_operativas, por máquina.
@@ -259,10 +273,10 @@ def compute_disponibilidad(
 
     Devuelve (valor_global_pct, por_maquina, horas_disp_total, horas_parada_total).
     """
-    actividad = _actividad_por_maquina(db, inicio, fin, maquina_id)
+    actividad = _actividad_por_maquina(db, inicio, fin, maquina_id, maquina_ids)
     dias_validos = {mid: info[2] for mid, info in actividad.items()}
-    paradas = _horas_parada_por_maquina(db, inicio, fin, maquina_id, dias_validos)
-    maquinas = _maquinas_universo(db, inicio, fin, maquina_id)
+    paradas = _horas_parada_por_maquina(db, inicio, fin, maquina_id, dias_validos, maquina_ids)
+    maquinas = _maquinas_universo(db, inicio, fin, maquina_id, maquina_ids)
 
     por_maquina: list[MaquinaAvailabilityOut] = []
     horas_disp_total = 0.0
@@ -303,6 +317,7 @@ def compute_eficiencia(
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
+    maquina_ids=None,
 ) -> Tuple[float, List[MaquinaEficienciaOut], int, float]:
     """
     Eficiencia = producción real / producción teórica.
@@ -314,8 +329,8 @@ def compute_eficiencia(
     Paradas NO se descuentan (ya afectan Disponibilidad en el OEE).
     Máquinas con calcula_capacidad=False se excluyen.
     """
-    actividad = _actividad_por_maquina(db, inicio, fin, maquina_id)
-    maquinas = _maquinas_universo(db, inicio, fin, maquina_id)
+    actividad = _actividad_por_maquina(db, inicio, fin, maquina_id, maquina_ids)
+    maquinas = _maquinas_universo(db, inicio, fin, maquina_id, maquina_ids)
 
     q = db.query(
         RegistroProduccion.maquina,
@@ -325,8 +340,7 @@ def compute_eficiencia(
             + func.coalesce(RegistroProduccion.desecho, 0)
         ),
     ).filter(RegistroProduccion.fecha >= inicio, RegistroProduccion.fecha <= fin)
-    if maquina_id is not None:
-        q = q.filter(RegistroProduccion.maquina == maquina_id)
+    q = _filtrar_maquina(q, RegistroProduccion.maquina, maquina_id, maquina_ids)
     prod_por_maquina = dict(q.group_by(RegistroProduccion.maquina).all())
 
     por_maquina: list[MaquinaEficienciaOut] = []
@@ -381,6 +395,7 @@ def compute_calidad(
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
+    maquina_ids=None,
 ) -> Tuple[float, List[MaquinaCalidadOut], int, int]:
     """
     Calidad = SUM(produccion) / SUM(produccion + clase_b + desecho).
@@ -396,8 +411,7 @@ def compute_calidad(
         func.sum(func.coalesce(RegistroProduccion.clase_b, 0)),
         func.sum(func.coalesce(RegistroProduccion.desecho, 0)),
     ).filter(RegistroProduccion.fecha >= inicio, RegistroProduccion.fecha <= fin)
-    if maquina_id is not None:
-        q = q.filter(RegistroProduccion.maquina == maquina_id)
+    q = _filtrar_maquina(q, RegistroProduccion.maquina, maquina_id, maquina_ids)
     rows = q.group_by(RegistroProduccion.maquina).all()
 
     ids = [r[0] for r in rows if r[0] is not None]
@@ -464,6 +478,7 @@ def compute_oee(
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
+    maquina_ids=None,
 ) -> Tuple[float, List[MaquinaOEEOut], float, float, float]:
     """
     OEE = Disponibilidad × Rendimiento (Eficiencia) × Calidad.
@@ -477,9 +492,9 @@ def compute_oee(
 
     Devuelve (oee_global_pct, por_maquina, disp_global, rend_global, cal_global).
     """
-    d_glob, d_list, _, _ = compute_disponibilidad(db, inicio, fin, maquina_id)
-    r_glob, r_list, _, _ = compute_eficiencia(db, inicio, fin, maquina_id)
-    q_glob, q_list, _, _ = compute_calidad(db, inicio, fin, maquina_id)
+    d_glob, d_list, _, _ = compute_disponibilidad(db, inicio, fin, maquina_id, maquina_ids)
+    r_glob, r_list, _, _ = compute_eficiencia(db, inicio, fin, maquina_id, maquina_ids)
+    q_glob, q_list, _, _ = compute_calidad(db, inicio, fin, maquina_id, maquina_ids)
 
     valor_global = round((d_glob / 100.0) * (r_glob / 100.0) * (q_glob / 100.0) * 100, 1)
 
@@ -562,61 +577,120 @@ def sync_completaciones(db: Session) -> None:
     db.commit()
 
 
+def ops_del_periodo(db: Session, inicio_d: date, fin_d: date) -> tuple[list, list]:
+    """
+    Universo de OPs comprometidas en [inicio_d, fin_d], en dos partes:
+    `(vivas, cierres_huerfanos)`.
+
+    SIESA purga de `dbo.op_numeros` las OPs viejas: a día de hoy sólo quedan las
+    de los últimos meses. `planeacion.op_cierre` es el libro que KOS lleva
+    precisamente para que esas entregas no se evaporen, y conserva su fecha
+    comprometida, su cantidad y si llegaron tarde.
+
+    Contar el numerador desde el libro y el denominador sólo desde las OPs vivas
+    es lo que hacía que meses ya purgados publicaran 100% de Tasa de Servicio
+    teniendo decenas de entregas tarde — y que un mes a medio purgar diera un
+    porcentaje negativo. El universo correcto es la unión de ambas fuentes.
+    """
+    from models.planning import OpCierre
+
+    vivas = (
+        db.query(OpNumero)
+        .filter(
+            OpNumero.tipo_inv.like('%1430K.ex%'),
+            OpNumero.f851_fecha_terminacion >= inicio_d,
+            OpNumero.f851_fecha_terminacion <= fin_d,
+        )
+        .all()
+    )
+    doctos_vivos = {op.docto for op in vivas}
+
+    cierres = (
+        db.query(OpCierre)
+        .filter(
+            OpCierre.fecha_prometida >= inicio_d,
+            OpCierre.fecha_prometida <= fin_d,
+        )
+        .all()
+    )
+    huerfanos = [c for c in cierres if c.op_docto not in doctos_vivos]
+    return vivas, huerfanos
+
+
 def compute_tasa_servicio(
     db: Session,
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
+    maquina_ids=None,
 ) -> Tuple[float, int, int]:
     """
     Tasa de Servicio = (1 - atrasadas / total) × 100.
 
-    Atrasadas = incompletas vencidas + completadas tarde (registradas en planeacion.op_cierre).
-    Devuelve (valor_pct, total, atrasadas).
+    Total     = OPs vivas comprometidas en el período ∪ cierres registrados por
+                KOS cuya OP ya no existe en SIESA (ver `ops_del_periodo`).
+    Atrasadas = incompletas vencidas + completadas tarde (planeacion.op_cierre).
+
+    Con filtro de máquina la atribución se hace con `resolver_maquina_por_op` —
+    la MISMA que usa `compute_tasa_servicio_por_maquina`, para que el KPI no
+    cambie según por dónde se entre. (Antes el filtro por máquina se hacía con un
+    JOIN contra `asignaciones`, que atribuía distinto y además duplicaba las OPs
+    con más de una asignación.)
     """
-    from models.planning import OpCierre, Asignacion
-    hoy = datetime.now()
+    from models.planning import OpCierre
+    hoy = datetime.now().date()
     inicio_d = inicio.date() if isinstance(inicio, datetime) else inicio
     fin_d = fin.date() if isinstance(fin, datetime) else fin
 
-    q_total = db.query(func.count(OpNumero.Id)).filter(
-        OpNumero.tipo_inv.like('%1430K.ex%'),
-        OpNumero.f851_fecha_terminacion >= inicio_d,
-        OpNumero.f851_fecha_terminacion <= fin_d,
-    )
-    if maquina_id is not None:
-        q_total = q_total.join(
-            Asignacion, Asignacion.op_docto == OpNumero.docto, isouter=False
-        ).filter(Asignacion.maquina_id == maquina_id, Asignacion.suspendida == False)
-    total = q_total.scalar() or 0
+    vivas, huerfanos = ops_del_periodo(db, inicio_d, fin_d)
+    if not vivas and not huerfanos:
+        return 100.0, 0, 0
 
-    # Incompletas vencidas
-    q_atr = db.query(func.count(OpNumero.Id)).filter(
-        OpNumero.tipo_inv.like('%1430K.ex%'),
-        OpNumero.f851_fecha_terminacion >= inicio_d,
-        OpNumero.f851_fecha_terminacion <= fin_d,
-        OpNumero.f851_fecha_terminacion < hoy.date(),
-        OpNumero.cant_consumida < OpNumero.cantidad,
+    filtrado = maquina_id is not None or maquina_ids is not None
+    permitidas = (
+        ({maquina_id} if maquina_id is not None else set(maquina_ids or []))
+        if filtrado else None
     )
-    if maquina_id is not None:
-        q_atr = q_atr.join(
-            Asignacion, Asignacion.op_docto == OpNumero.docto, isouter=False
-        ).filter(Asignacion.maquina_id == maquina_id, Asignacion.suspendida == False)
-    incompletas = q_atr.scalar() or 0
-
-    # Completadas tarde (registradas en planeacion.op_cierre)
-    q_tard = db.query(func.count(OpCierre.op_docto)).filter(
-        OpCierre.fecha_prometida >= inicio_d,
-        OpCierre.fecha_prometida <= fin_d,
-        OpCierre.fue_tarde == True,
+    maq_por_op = (
+        resolver_maquina_por_op(db, vivas, [c.op_docto for c in huerfanos])
+        if filtrado else {}
     )
-    if maquina_id is not None:
-        q_tard = q_tard.join(
-            Asignacion, Asignacion.op_docto == OpCierre.op_docto, isouter=False
-        ).filter(Asignacion.maquina_id == maquina_id, Asignacion.suspendida == False)
-    tard_compl = q_tard.scalar() or 0
 
-    atrasadas = incompletas + tard_compl
+    doctos = [op.docto for op in vivas]
+    tarde_doctos = {
+        c.op_docto
+        for c in db.query(OpCierre).filter(
+            OpCierre.op_docto.in_(doctos),
+            OpCierre.fecha_prometida >= inicio_d,
+            OpCierre.fecha_prometida <= fin_d,
+            OpCierre.fue_tarde == True,  # noqa: E712
+        ).all()
+    } if doctos else set()
+
+    total = 0
+    atrasadas = 0
+
+    for op in vivas:
+        if permitidas is not None and (maq_por_op.get(op.docto, 0) or 0) not in permitidas:
+            continue
+        total += 1
+        fp = op.f851_fecha_terminacion
+        fecha_prom = fp.date() if hasattr(fp, "date") else fp
+        incompleta_vencida = (
+            fecha_prom is not None
+            and fecha_prom < hoy
+            and (op.cant_consumida or 0) < (op.cantidad or 0)
+        )
+        if incompleta_vencida or op.docto in tarde_doctos:
+            atrasadas += 1
+
+    for c in huerfanos:
+        if permitidas is not None and (maq_por_op.get(c.op_docto, 0) or 0) not in permitidas:
+            continue
+        total += 1
+        if c.fue_tarde:
+            atrasadas += 1
+
     tasa = round((1 - atrasadas / total) * 100, 1) if total > 0 else 100.0
     return tasa, total, atrasadas
 
@@ -652,12 +726,18 @@ def _maquina_id_por_ruta(db: Session) -> dict[str, tuple[int, str]]:
     return out
 
 
-def resolver_maquina_por_op(db: Session, ops: list) -> dict[int, int]:
+def resolver_maquina_por_op(
+    db: Session, ops: list, doctos_extra: Optional[list[int]] = None
+) -> dict[int, int]:
     """
     op_docto -> maquina_id.
     Base: máquina de la ruta del OP
     (OpNumero.ruta_op -> RutaSiesa.nombre_ruta -> Maquina.rutas_siesa_id).
     La máquina con mayor producción real registrada prevalece sobre la base de ruta.
+
+    `doctos_extra` son OPs que ya no existen en dbo.op_numeros (SIESA las purga)
+    pero de las que KOS conserva el cierre. Sin fila de OP no hay ruta, así que
+    se resuelven sólo por producción registrada.
     """
     ruta_map = _maquina_id_por_ruta(db)
 
@@ -667,7 +747,7 @@ def resolver_maquina_por_op(db: Session, ops: list) -> dict[int, int]:
         if hit:
             res[op.docto] = hit[0]
 
-    doctos = [op.docto for op in ops]
+    doctos = [op.docto for op in ops] + list(doctos_extra or [])
     if doctos:
         prod_rows = (
             db.query(
@@ -704,6 +784,9 @@ def compute_tasa_servicio_por_maquina(
     Cada OP cuenta para exactamente una máquina, así que la suma por máquina
     cuadra con el total mensual.
     Atrasadas = incompletas vencidas + completadas tarde (planeacion.op_cierre).
+
+    El universo incluye los cierres huérfanos (OPs purgadas de SIESA) — ver
+    `ops_del_periodo`.
     """
     from models.planning import OpCierre
 
@@ -711,19 +794,11 @@ def compute_tasa_servicio_por_maquina(
     inicio_d = inicio.date() if isinstance(inicio, datetime) else inicio
     fin_d = fin.date() if isinstance(fin, datetime) else fin
 
-    ops = (
-        db.query(OpNumero)
-        .filter(
-            OpNumero.tipo_inv.like('%1430K.ex%'),
-            OpNumero.f851_fecha_terminacion >= inicio_d,
-            OpNumero.f851_fecha_terminacion <= fin_d,
-        )
-        .all()
-    )
-    if not ops:
+    ops, huerfanos = ops_del_periodo(db, inicio_d, fin_d)
+    if not ops and not huerfanos:
         return []
 
-    maq_por_op = resolver_maquina_por_op(db, ops)
+    maq_por_op = resolver_maquina_por_op(db, ops, [c.op_docto for c in huerfanos])
 
     doctos = [op.docto for op in ops]
     tarde_doctos = {
@@ -734,7 +809,7 @@ def compute_tasa_servicio_por_maquina(
             OpCierre.fecha_prometida <= fin_d,
             OpCierre.fue_tarde == True,  # noqa: E712
         ).all()
-    }
+    } if doctos else set()
 
     agg: dict[int, dict] = {}   # maquina_id (0 = sin asignar) -> {total, atrasadas}
     for op in ops:
@@ -750,6 +825,13 @@ def compute_tasa_servicio_por_maquina(
             and (op.cant_consumida or 0) < (op.cantidad or 0)
         )
         if incompleta_vencida or op.docto in tarde_doctos:
+            bucket["atrasadas"] += 1
+
+    for c in huerfanos:
+        mid = maq_por_op.get(c.op_docto, 0) or 0
+        bucket = agg.setdefault(mid, {"total": 0, "atrasadas": 0})
+        bucket["total"] += 1
+        if c.fue_tarde:
             bucket["atrasadas"] += 1
 
     return [

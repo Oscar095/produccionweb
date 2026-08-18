@@ -6,16 +6,23 @@ import {
 } from 'recharts'
 import {
   BarChart3, Target, Gauge, Zap, ShieldCheck, TrendingUp, Layers, Table2,
-  Loader2, AlertCircle, CheckCircle2, Clock, PackageCheck, Activity, type LucideIcon,
+  Loader2, AlertCircle, CheckCircle2, Clock, PackageCheck, Activity,
+  LayoutDashboard, type LucideIcon,
 } from 'lucide-react'
 import {
   fetchIndicador, fetchOpsTasaServicio,
   type KpiKey, type IndicadorData, type MaquinaValor, type OpTasaServicio, type EstadoOp,
 } from '../api/indicadores'
+import { fetchRanking, fetchTendencia, type FiltroAnalitica } from '../api/analitica'
 import { getMaquinas, getRutasSiesa } from '../api/config'
 import CapacidadesPanel from '../components/CapacidadesPanel'
+import ResumenPanel from '../components/analitica/ResumenPanel'
+import ChartCard, { EstadoVacio } from '../components/analitica/ChartCard'
+import TendenciaChart, { TablaTendencia } from '../components/analitica/TendenciaChart'
+import { TopCriticas, TopMejores } from '../components/analitica/RankingPanel'
+import { colorPorValor } from '../components/analitica/viz'
 
-type TabKey = KpiKey | 'capacidad'
+type TabKey = KpiKey | 'capacidad' | 'resumen'
 
 type TabDef = {
   key: TabKey
@@ -26,6 +33,13 @@ type TabDef = {
 }
 
 const TABS: TabDef[] = [
+  {
+    key: 'resumen',
+    label: 'Resumen',
+    Icon: LayoutDashboard,
+    accent: 'text-blue-600 bg-blue-100',
+    description: 'Vista ejecutiva: tendencias, acumulados, participación y focos de acción',
+  },
   {
     key: 'oee',
     label: 'OEE',
@@ -78,12 +92,9 @@ function currentMonthString(): string {
 interface MaquinaOpt { id: number; nombre: string; rutas_siesa_id: number | null }
 interface RutaOpt { id: number; nombre_ruta: string }
 
-function colorForValue(valor: number, meta: number | null | undefined): string {
-  const reference = Math.min(Math.max(meta ?? 80, 1), 100)
-  if (valor >= reference) return '#10B981'      // emerald
-  if (valor >= reference * 0.8) return '#F59E0B' // amber
-  return '#F43F5E'                                // rose
-}
+// El semáforo vive en components/analitica/viz.ts para que gráficos, tablas y
+// tarjetas nuevas compartan exactamente el mismo criterio y los mismos hex.
+const colorForValue = colorPorValor
 
 // ── Columnas por KPI para la tabla detallada ───────────────
 
@@ -127,14 +138,20 @@ function getColumns(kpi: KpiKey): ColDef[] {
 }
 
 export default function Indicadores() {
-  const [activeTab, setActiveTab] = useState<TabKey>('oee')
+  const [activeTab, setActiveTab] = useState<TabKey>('resumen')
   const [mes, setMes] = useState<string>(currentMonthString())
   const [maquinaId, setMaquinaId] = useState<number | undefined>(undefined)
   const [rutaId, setRutaId] = useState<number | undefined>(undefined)
   const [ytd, setYtd] = useState(false)
   const [opsFiltro, setOpsFiltro] = useState<EstadoOp | 'Todas'>('Todas')
 
-  const isKpiTab = activeTab !== 'capacidad'
+  const isKpiTab = activeTab !== 'capacidad' && activeTab !== 'resumen'
+  const conFiltros = activeTab !== 'capacidad'
+
+  const filtro: FiltroAnalitica = useMemo(
+    () => ({ mes, ytd, maquinaId, rutaId }),
+    [mes, ytd, maquinaId, rutaId],
+  )
 
   const { data: maquinas = [] } = useQuery<MaquinaOpt[]>({
     queryKey: ['maquinas-config'],
@@ -153,9 +170,24 @@ export default function Indicadores() {
     : maquinas
 
   const { data, isLoading, isFetching, isError, error } = useQuery<IndicadorData>({
-    queryKey: ['indicador', activeTab, mes, maquinaId, ytd],
-    queryFn: () => fetchIndicador(activeTab as KpiKey, mes, maquinaId, ytd),
+    queryKey: ['indicador', activeTab, mes, maquinaId, rutaId, ytd],
+    queryFn: () => fetchIndicador(activeTab as KpiKey, mes, maquinaId, ytd, rutaId),
     enabled: isKpiTab,
+  })
+
+  // Tendencia y rankings del KPI activo — las mismas piezas que usa el Resumen.
+  const tendencia = useQuery({
+    queryKey: ['analitica', 'tendencia', activeTab, 'mes', mes, maquinaId, rutaId],
+    queryFn: () => fetchTendencia(filtro, activeTab as KpiKey, 'mes', 12),
+    enabled: isKpiTab,
+    staleTime: 300_000,
+  })
+
+  const ranking = useQuery({
+    queryKey: ['analitica', 'ranking', activeTab, mes, ytd, maquinaId, rutaId],
+    queryFn: () => fetchRanking(filtro, activeTab as KpiKey, 10, 3),
+    enabled: isKpiTab,
+    staleTime: 300_000,
   })
 
   const { data: opsData = [], isLoading: opsLoading } = useQuery<OpTasaServicio[]>({
@@ -190,7 +222,7 @@ export default function Indicadores() {
                 OEE, Tasa de Servicio, Disponibilidad, Eficiencia, Calidad y Capacidad — vista mensual, acumulada y por máquina
               </p>
             </div>
-            {isKpiTab && (
+            {conFiltros && (
               <div className="flex items-center gap-3 flex-wrap">
                 <div className="inline-flex rounded-xl border border-white/20 overflow-hidden bg-white/5 backdrop-blur-sm">
                   <button
@@ -273,8 +305,11 @@ export default function Indicadores() {
           })}
         </div>
 
+        {/* Panel Resumen ejecutivo */}
+        {activeTab === 'resumen' && <ResumenPanel filtro={filtro} />}
+
         {/* Panel Capacidad */}
-        {!isKpiTab && <CapacidadesPanel cursorInicial={new Date()} />}
+        {activeTab === 'capacidad' && <CapacidadesPanel cursorInicial={new Date()} />}
 
         {/* KPI sections — solo cuando NO es capacidad */}
         {isKpiTab && <>
@@ -534,7 +569,33 @@ export default function Indicadores() {
           </div>
         )}
 
-        {/* Sección 5: Listado de OPs — solo en tasa_servicio */}
+        {/* Sección 5: Tendencia de 12 meses del KPI activo */}
+        <ChartCard
+          titulo={`Tendencia · ${tab.label}`}
+          Icon={TrendingUp}
+          meta="últimos 12 meses"
+          refrescando={tendencia.isFetching && !tendencia.isLoading}
+          nota="La banda gris es media ± 1σ: dentro de ella la variación es la normal del proceso, fuera hay algo que explicar. La pendiente resume si el indicador sube o baja."
+          tabla={tendencia.data && <TablaTendencia data={tendencia.data} />}
+        >
+          {tendencia.isLoading ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-slate-400 text-sm">
+              <Loader2 size={16} className="animate-spin" /> Calculando tendencia…
+            </div>
+          ) : tendencia.data ? (
+            <TendenciaChart data={tendencia.data} />
+          ) : <EstadoVacio />}
+        </ChartCard>
+
+        {/* Sección 6: Rankings del KPI activo */}
+        {ranking.data && (
+          <>
+            <TopMejores data={ranking.data} />
+            <TopCriticas data={ranking.data} />
+          </>
+        )}
+
+        {/* Sección 7: Listado de OPs — solo en tasa_servicio */}
         {activeTab === 'tasa_servicio' && (
           <OpsListado ops={opsData} isLoading={opsLoading} filtro={opsFiltro} setFiltro={setOpsFiltro} />
         )}

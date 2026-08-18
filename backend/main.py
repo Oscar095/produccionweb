@@ -18,7 +18,7 @@ from models.planning import (
     Rol, RolPermiso, RutaSiesa, KanbanPrioridad, KanbanCheck, MetaKPI, OpCierre,
 )
 
-from routers import auth, gantt, production, maintenance, planning, reports, roles, config, koski_ia, indicadores
+from routers import auth, gantt, production, maintenance, planning, reports, roles, config, koski_ia, indicadores, analitica
 
 app = FastAPI(
     title="KOS Xpress — Planeación de Producción",
@@ -48,6 +48,7 @@ app.include_router(roles.router)
 app.include_router(config.router)
 app.include_router(koski_ia.router)
 app.include_router(indicadores.router)
+app.include_router(analitica.router)
 
 
 @app.on_event("startup")

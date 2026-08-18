@@ -28,7 +28,7 @@ from schemas.indicadores import (
 )
 from services.indicadores_service import (
     compute_tasa_servicio, compute_tasa_servicio_por_maquina,
-    resolver_maquina_por_op,
+    ops_del_periodo, resolver_maquina_por_op,
     sync_completaciones,
     compute_disponibilidad, compute_eficiencia, compute_calidad, compute_oee,
     iter_semanas_mes,
@@ -98,28 +98,40 @@ def _bounds_mes(year: int, month: int, acotar_a_hoy: bool = True) -> tuple[datet
     return inicio, fin
 
 
+def _maquina_ids_de_ruta(db: Session, ruta_id: Optional[int]):
+    """Máquinas de una ruta. None = sin filtro de ruta."""
+    if ruta_id is None:
+        return None
+    from models.production import Maquina
+    return {
+        mid for (mid,) in db.query(Maquina.Id)
+        .filter(Maquina.rutas_siesa_id == ruta_id).all()
+    }
+
+
 def _compute_one(
     kpi_internal: str,
     db: Session,
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int],
+    maquina_ids=None,
 ) -> float:
     """Devuelve sólo el valor global del KPI en el período."""
     if kpi_internal == "tasa_servicio":
-        valor, _, _ = compute_tasa_servicio(db, inicio, fin, maquina_id)
+        valor, _, _ = compute_tasa_servicio(db, inicio, fin, maquina_id, maquina_ids)
         return valor
     if kpi_internal == "disponibilidad":
-        valor, _, _, _ = compute_disponibilidad(db, inicio, fin, maquina_id)
+        valor, _, _, _ = compute_disponibilidad(db, inicio, fin, maquina_id, maquina_ids)
         return valor
     if kpi_internal == "eficiencia":
-        valor, _, _, _ = compute_eficiencia(db, inicio, fin, maquina_id)
+        valor, _, _, _ = compute_eficiencia(db, inicio, fin, maquina_id, maquina_ids)
         return valor
     if kpi_internal == "calidad":
-        valor, _, _, _ = compute_calidad(db, inicio, fin, maquina_id)
+        valor, _, _, _ = compute_calidad(db, inicio, fin, maquina_id, maquina_ids)
         return valor
     if kpi_internal == "oee":
-        valor, _, _, _, _ = compute_oee(db, inicio, fin, maquina_id)
+        valor, _, _, _, _ = compute_oee(db, inicio, fin, maquina_id, maquina_ids)
         return valor
     raise HTTPException(status_code=400, detail=f"KPI no soportado: {kpi_internal}")
 
@@ -129,6 +141,7 @@ def _compute_por_maquina(
     db: Session,
     inicio: datetime,
     fin: datetime,
+    maquina_ids=None,
 ) -> list[MaquinaValorOut]:
     """
     Calcula el KPI por cada máquina y devuelve MaquinaValorOut con campos
@@ -136,7 +149,7 @@ def _compute_por_maquina(
     e incluye pseudo-máquina 'Sin asignar' si hay OPs no asignadas.
     """
     if kpi_internal == "disponibilidad":
-        _, lista, _, _ = compute_disponibilidad(db, inicio, fin, None)
+        _, lista, _, _ = compute_disponibilidad(db, inicio, fin, None, maquina_ids)
         return [
             MaquinaValorOut(
                 maquina_id=m.maquina_id,
@@ -150,7 +163,7 @@ def _compute_por_maquina(
         ]
 
     if kpi_internal == "eficiencia":
-        _, lista, _, _ = compute_eficiencia(db, inicio, fin, None)
+        _, lista, _, _ = compute_eficiencia(db, inicio, fin, None, maquina_ids)
         return [
             MaquinaValorOut(
                 maquina_id=m.maquina_id,
@@ -166,7 +179,7 @@ def _compute_por_maquina(
         ]
 
     if kpi_internal == "calidad":
-        _, lista, _, _ = compute_calidad(db, inicio, fin, None)
+        _, lista, _, _ = compute_calidad(db, inicio, fin, None, maquina_ids)
         return [
             MaquinaValorOut(
                 maquina_id=m.maquina_id,
@@ -181,7 +194,7 @@ def _compute_por_maquina(
         ]
 
     if kpi_internal == "oee":
-        _, lista, _, _, _ = compute_oee(db, inicio, fin, None)
+        _, lista, _, _, _ = compute_oee(db, inicio, fin, None, maquina_ids)
         return [
             MaquinaValorOut(
                 maquina_id=m.maquina_id,
@@ -200,6 +213,8 @@ def _compute_por_maquina(
         # La máquina de cada OP se resuelve por ruta (la fila maquina_id=0 ya
         # viene incluida como "Sin asignar" desde el service).
         rows = compute_tasa_servicio_por_maquina(db, inicio, fin)
+        if maquina_ids is not None:
+            rows = [r for r in rows if r["maquina_id"] in maquina_ids]
         real_ids = [r["maquina_id"] for r in rows if r["maquina_id"] != 0]
         nombres = {
             m.Id: m.nombre
@@ -257,17 +272,9 @@ def get_ops_tasa_servicio(
     fin_d = fin.date()
     hoy_d = date.today()
 
-    ops = (
-        db.query(OpNumero)
-        .filter(
-            OpNumero.tipo_inv.like('%1430K.ex%'),
-            OpNumero.f851_fecha_terminacion >= inicio_d,
-            OpNumero.f851_fecha_terminacion <= fin_d,
-        )
-        .order_by(OpNumero.f851_fecha_terminacion)
-        .all()
-    )
-    if not ops:
+    ops, huerfanos = ops_del_periodo(db, inicio_d, fin_d)
+    ops.sort(key=lambda o: o.f851_fecha_terminacion or date.min)
+    if not ops and not huerfanos:
         return []
 
     doctos = [op.docto for op in ops]
@@ -276,7 +283,7 @@ def get_ops_tasa_servicio(
     cierres = {
         c.op_docto: c
         for c in db.query(OpCierre).filter(OpCierre.op_docto.in_(doctos)).all()
-    }
+    } if doctos else {}
 
     # ── Última fecha de registro de producción por OP (para fecha_completada) ──
     prod_rows = (
@@ -294,7 +301,7 @@ def get_ops_tasa_servicio(
             op_ultima_fecha[num_op] = ultima_f.date() if hasattr(ultima_f, 'date') else ultima_f
 
     # ── Máquina por OP: ruta como base, la producción real prevalece ──
-    maq_por_op = resolver_maquina_por_op(db, ops)
+    maq_por_op = resolver_maquina_por_op(db, ops, [c.op_docto for c in huerfanos])
     all_maq_ids = set(maq_por_op.values())
     maquinas: dict[int, Maquina] = (
         {m.Id: m for m in db.query(Maquina).filter(Maquina.Id.in_(all_maq_ids)).all()}
@@ -350,6 +357,29 @@ def get_ops_tasa_servicio(
             dias_atraso=dias_atraso,
         ))
 
+    # OPs purgadas de SIESA de las que KOS conserva el cierre. Sin esto la tabla
+    # aparecería vacía en meses ya purgados aunque el KPI cuente sus atrasos.
+    for c in sorted(huerfanos, key=lambda x: x.fecha_prometida):
+        maq_id = maq_por_op.get(c.op_docto)
+        maq = maquinas.get(maq_id) if maq_id else None
+        cant = c.cantidad or 0
+        consumida = c.cant_consumida or 0
+        result.append(OpTasaServicioOut(
+            op_docto=c.op_docto,
+            item=None,
+            referencia=None,
+            marca=None,
+            maquina_id=maq_id,
+            maquina_nombre=maq.nombre if maq else None,
+            fecha_prometida=c.fecha_prometida,
+            fecha_completada=c.fecha_completada,
+            cantidad=cant,
+            cant_consumida=consumida,
+            pct_completado=round(min(consumida / cant * 100, 100), 1) if cant else 0.0,
+            estado="Completada tarde" if c.fue_tarde else "A tiempo",
+            dias_atraso=(c.fecha_completada - c.fecha_prometida).days if c.fue_tarde else None,
+        ))
+
     return result
 
 
@@ -358,6 +388,7 @@ def get_indicador(
     kpi: str,
     mes: Optional[str] = Query(default=None, description="Mes en formato YYYY-MM. Default: mes actual."),
     maquina_id: Optional[int] = Query(default=None, description="Filtrar valor_periodo y por_semana por una máquina."),
+    ruta_id: Optional[int] = Query(default=None, description="Filtrar por ruta SIESA (todas sus máquinas)."),
     ytd: bool = Query(default=False, description="Si True, calcula desde el 1 de enero del año hasta hoy con desglose mensual."),
     db: Session = Depends(get_db),
     _=Depends(get_current_user),
@@ -366,6 +397,10 @@ def get_indicador(
     kpi_norm = kpi.replace("-", "_").lower()
     if kpi_norm not in {"tasa_servicio", "disponibilidad", "eficiencia", "calidad", "oee"}:
         raise HTTPException(status_code=404, detail=f"KPI '{kpi}' no encontrado")
+
+    # El filtro de máquina es más específico que el de ruta: si vienen los dos,
+    # manda la máquina.
+    maquina_ids = _maquina_ids_de_ruta(db, ruta_id) if maquina_id is None else None
 
     year, month = _parse_mes(mes)
 
@@ -385,7 +420,7 @@ def get_indicador(
                 semana_label=_MESES_CORTO[m],
                 inicio=m_ini.date(),
                 fin=m_fin.date(),
-                valor=_compute_one(kpi_norm, db, m_ini, m_fin, maquina_id),
+                valor=_compute_one(kpi_norm, db, m_ini, m_fin, maquina_id, maquina_ids),
             ))
     else:
         # tasa_servicio usa el mes completo; los demás acotan a hoy
@@ -397,12 +432,12 @@ def get_indicador(
         for sem_ini, sem_fin, label in iter_semanas_mes(year, month):
             estado = _sem_estado(sem_ini, sem_fin)
             if kpi_norm == "tasa_servicio":
-                valor = _compute_one(kpi_norm, db, sem_ini, sem_fin, maquina_id)
+                valor = _compute_one(kpi_norm, db, sem_ini, sem_fin, maquina_id, maquina_ids)
             else:
                 sem_fin_efectivo = min(sem_fin, hoy)
                 if sem_fin_efectivo < sem_ini:
                     continue
-                valor = _compute_one(kpi_norm, db, sem_ini, sem_fin_efectivo, maquina_id)
+                valor = _compute_one(kpi_norm, db, sem_ini, sem_fin_efectivo, maquina_id, maquina_ids)
             por_semana.append(SemanaValorOut(
                 semana_label=label,
                 inicio=sem_ini.date(),
@@ -411,10 +446,11 @@ def get_indicador(
                 estado=estado,
             ))
 
-    valor_periodo = _compute_one(kpi_norm, db, inicio, fin, maquina_id)
+    valor_periodo = _compute_one(kpi_norm, db, inicio, fin, maquina_id, maquina_ids)
 
-    # Por máquina (global del mes, sin filtrar por maquina_id para comparar todas)
-    por_maquina = _compute_por_maquina(kpi_norm, db, inicio, fin)
+    # Por máquina: no se filtra por maquina_id (para poder comparar todas), pero
+    # sí por ruta — si el usuario acotó a una ruta, el listado debe acotarse igual.
+    por_maquina = _compute_por_maquina(kpi_norm, db, inicio, fin, maquina_ids)
 
     return IndicadorOut(
         kpi=kpi_norm,

@@ -55,10 +55,12 @@ export const fetchIndicador = (
   mes?: string,
   maquinaId?: number,
   ytd?: boolean,
+  rutaId?: number,
 ): Promise<IndicadorData> => {
   const params: Record<string, string | number | boolean> = {}
   if (mes) params.mes = mes
   if (maquinaId != null) params.maquina_id = maquinaId
+  if (rutaId != null) params.ruta_id = rutaId
   if (ytd) params.ytd = true
   return api.get(`/api/indicadores/${kpi}`, { params }).then(r => r.data)
 }
