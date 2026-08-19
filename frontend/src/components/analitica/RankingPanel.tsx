@@ -174,8 +174,10 @@ function TarjetaCritica({ m, data, puesto }: { m: ItemRanking; data: RankingData
             {m.valor.toFixed(1)}%
           </p>
           {m.gap_pts != null && (
-            <p className="text-xs text-rose-600 font-medium tabular-nums">
-              {m.gap_pts.toFixed(1)} pts vs meta
+            <p className={`text-xs font-medium tabular-nums ${
+              m.gap_pts < 0 ? 'text-rose-600' : 'text-emerald-600'
+            }`}>
+              {m.gap_pts >= 0 ? '+' : ''}{m.gap_pts.toFixed(1)} pts vs meta
             </p>
           )}
         </div>
@@ -236,9 +238,15 @@ export function TopCriticas({ data }: { data: RankingData }) {
       }
     >
       {!data.criticas.length ? (
-        <EstadoVacio mensaje="Ninguna máquina por debajo de la meta en este período." />
+        <EstadoVacio
+          mensaje={
+            data.meta != null
+              ? `Ninguna máquina por debajo de la meta (${data.meta}%) en este período.`
+              : 'Sin máquinas evaluables en este período.'
+          }
+        />
       ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
           {data.criticas.map((m, i) => (
             <TarjetaCritica key={m.maquina_id} m={m} data={data} puesto={i + 1} />
           ))}

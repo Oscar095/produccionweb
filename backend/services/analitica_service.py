@@ -31,19 +31,14 @@ Las vistas nuevas DEBEN reproducir exactamente los números de
   * Se excluyen las máquinas cuyo estado es 'no disponible', y de Eficiencia
     además las que tienen `calcula_capacidad = False` o `capacidad_hora <= 0`.
 
-NOTA DELIBERADA sobre `desecho`
--------------------------------
-`dbo.registro_produccion.desecho` se interpreta de dos formas distintas en el
-sistema y ESO SE MANTIENE A PROPÓSITO para que estas vistas reconcilien con los
-tabs existentes:
-
-  * Eficiencia  → lo suma CRUDO como unidades
-    (`indicadores_service.compute_eficiencia`).
-  * Calidad     → lo trata como Kg y lo convierte a unidades ×125
-    (1 und ≈ 8 gr, `indicadores_service.compute_calidad`).
-
-Por eso `HechoDia` guarda `desecho_raw` sin transformar y cada KPI aplica su
-propia convención en el momento de calcular. No es un bug de esta capa.
+NOTA sobre `desecho`
+--------------------
+`dbo.registro_produccion.desecho` se trata como UNIDADES en todo el sistema.
+Hasta 2026-08 Calidad lo interpretaba como Kg y lo multiplicaba por 125
+(1 und ≈ 8 gr) mientras Eficiencia lo sumaba crudo; se eliminó esa conversión
+porque en planta el reporte no está estandarizado en una sola unidad de medida
+y el indicador salía muy por debajo de la realidad. Ahora los dos KPIs comparten
+convención.
 """
 from __future__ import annotations
 
@@ -65,7 +60,6 @@ from models.production import CentroCostos, Maquina, OpNumero, RegistroProduccio
 from services.indicadores_service import (
     ESTADO_CANCELADO,
     ESTADO_EN_PROCESO,
-    GRAMOS_POR_UNIDAD_DESECHO,
     _fin_del_dia,
     _horas_operativas_dia,
     ops_del_periodo,
@@ -639,9 +633,9 @@ def kpis(cs: Iterable[Celda]) -> KpiSet:
         r.dias += c.dias
     r.n_maquinas = len(maquinas)
 
-    # Calidad: desecho en Kg → unidades, convertido UNA vez sobre el total del
-    # bucket (convertir por día y sumar acumularía error de redondeo).
-    r.desecho_und = round(r.desecho_raw * 1000.0 / GRAMOS_POR_UNIDAD_DESECHO)
+    # El desecho se cuenta en unidades, sin convertir — misma convención que
+    # compute_calidad y compute_eficiencia.
+    r.desecho_und = r.desecho_raw
     r.produccion_total = r.buena + r.clase_b + r.desecho_und
 
     if r.horas_operativas > 0:

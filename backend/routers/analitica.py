@@ -426,7 +426,7 @@ def get_ranking(
     mes: Optional[str] = Query(default=None),
     ytd: bool = Query(default=False),
     top: int = Query(default=10, ge=1, le=50),
-    criticas: int = Query(default=3, ge=1, le=20),
+    criticas: int = Query(default=10, ge=1, le=50),
     min_horas: Optional[float] = Query(default=None, description="Base mínima. Default: max(8h, 5% de la mediana)."),
     maquina_id: Optional[int] = Query(default=None),
     ruta_id: Optional[int] = Query(default=None),
@@ -609,11 +609,18 @@ def get_ranking(
 
     mejores = sorted(items, key=lambda i: i.valor, reverse=True)[:top]
 
-    bajo_meta = [i for i in items if i.gap_pts is not None and i.gap_pts < 0]
-    pool = bajo_meta if bajo_meta else items
-    criticas_out = sorted(
-        pool, key=lambda i: (i.impacto_unidades, -i.valor), reverse=True
-    )[:criticas]
+    # Sólo son críticas las que están POR DEBAJO de la meta. Si el KPI no tiene
+    # meta configurada no hay contra qué medir la brecha y se listan las de peor
+    # valor; pero si la meta existe y nadie la incumple, la lista va vacía — no
+    # se inventan críticas para llenar el panel.
+    if meta is None:
+        pool = sorted(items, key=lambda i: i.valor)
+    else:
+        pool = sorted(
+            [i for i in items if i.gap_pts is not None and i.gap_pts < 0],
+            key=lambda i: (i.impacto_unidades, -i.valor), reverse=True,
+        )
+    criticas_out = pool[:criticas]
 
     excluidas.sort(key=lambda e: e.base_horas, reverse=True)
     return RankingOut(
@@ -1025,22 +1032,56 @@ def get_heatmap(
         ]) if kpi == "tasa_servicio" else _kpis_maquina_rango(bundle, ini_d, fin_d)
     )
 
+    # ── Carga de trabajo por máquina ──
+    # El KPI solo no basta para priorizar: un 40% en una máquina que mueve el
+    # 15% de la planta cuesta muchísimo más que el mismo 40% en una casi parada.
+    #
+    # La carga es SIEMPRE la misma base contra la que se mide cada indicador, de
+    # modo que `impacto = brecha × carga` sale exacto y explicable:
+    #   Calidad                → producción total del período (lo que sí se hizo)
+    #   Disponibilidad/Efic/OEE→ capacidad teórica (capacidad_hora × horas op.)
+    #   Tasa de Servicio       → OPs comprometidas
+    es_tasa = kpi == "tasa_servicio"
+    if es_tasa:
+        carga_label, carga_unidad = "OPs comprometidas", "OPs"
+    elif kpi == "calidad":
+        carga_label, carga_unidad = "Producción del período", "und"
+    else:
+        carga_label, carga_unidad = "Capacidad del período", "und"
+
     filas: list[FilaHeatmapOut] = []
     for mid, valores in matriz.items():
         if all(v is None for v in valores):
             continue
-        if kpi == "tasa_servicio":
+        sin_cap = False
+        if es_tasa:
             res = periodo_maq.get(mid)
             promedio = res[0] if res and res[1] > 0 else 0.0
             base = 0.0
+            carga = float(res[1]) if res else 0.0
         else:
             k = periodo_maq.get(mid)
             promedio = k.valor(kpi) if k and A.tiene_base(k, kpi) else 0.0
             base = round(k.horas_operativas, 1) if k else 0.0
+            carga = round(k.produccion_total if kpi == "calidad" else k.produccion_teorica, 1) if k else 0.0
+            # Sólo es una carencia de configuración si el KPI depende de la
+            # capacidad; Calidad se mide sobre producción real y no la necesita.
+            if kpi != "calidad":
+                info = bundle.maquinas.get(mid)
+                sin_cap = info is not None and not info.cuenta_capacidad
+
+        gap = (meta - promedio) if meta is not None else 0.0
         filas.append(FilaHeatmapOut(
             maquina_id=mid, maquina_nombre=nombres.get(mid),
             valores=valores, promedio=promedio, base_horas=base,
+            carga=carga,
+            impacto_unidades=round(max(0.0, gap) / 100.0 * carga, 1),
+            sin_capacidad=sin_cap,
         ))
+
+    carga_total = sum(f.carga for f in filas)
+    for f in filas:
+        f.carga_pct = round(f.carga / carga_total * 100, 1) if carga_total > 0 else 0.0
 
     filas.sort(key=lambda f: f.promedio, reverse=True)
     return HeatmapOut(
@@ -1051,4 +1092,7 @@ def get_heatmap(
             BucketOut(clave=b.clave, label=b.label, inicio=b.inicio, fin=b.fin) for b in buckets
         ],
         filas=filas,
+        carga_label=carga_label,
+        carga_unidad=carga_unidad,
+        carga_total=round(carga_total, 1),
     )

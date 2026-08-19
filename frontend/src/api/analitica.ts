@@ -223,6 +223,10 @@ export interface FilaHeatmap {
   valores: (number | null)[]
   promedio: number
   base_horas: number
+  carga: number
+  carga_pct: number
+  impacto_unidades: number
+  sin_capacidad: boolean
 }
 
 export interface HeatmapData {
@@ -231,6 +235,9 @@ export interface HeatmapData {
   meta: number | null
   buckets: Bucket[]
   filas: FilaHeatmap[]
+  carga_label: string
+  carga_unidad: string
+  carga_total: number
 }
 
 // ── Endpoints ───────────────────────────────────────────────
@@ -256,7 +263,7 @@ export const fetchRanking = (
   f: FiltroAnalitica,
   kpi: KpiKey,
   top = 10,
-  criticas = 3,
+  criticas = 10,
 ): Promise<RankingData> =>
   api
     .get('/api/analitica/ranking', { params: { ...baseParams(f), kpi, top, criticas } })

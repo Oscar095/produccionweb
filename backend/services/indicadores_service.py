@@ -385,11 +385,6 @@ def compute_eficiencia(
 
 # ── Calidad ─────────────────────────────────────────────────
 
-# Peso promedio de una unidad de desecho, para normalizar Kg → unidades.
-# 1 unidad ≈ 8 gr  →  1 Kg = 1000 gr = 125 unidades.
-GRAMOS_POR_UNIDAD_DESECHO = 8.0
-
-
 def compute_calidad(
     db: Session,
     inicio: datetime,
@@ -400,10 +395,15 @@ def compute_calidad(
     """
     Calidad = SUM(produccion) / SUM(produccion + clase_b + desecho).
 
-    Normalización de unidades: `produccion` (buena) y `clase_b` están en
-    unidades, pero `desecho` está en Kg. Se convierte el desecho a unidades
-    asumiendo un peso promedio de 8 gr por unidad (1 Kg = 125 und) antes de
-    sumarlo, para que el total quede en una sola unidad de medida.
+    TODO SE TRATA COMO UNIDADES. Hasta 2026-08 el desecho se asumía en Kg y se
+    convertía a unidades multiplicando por 125 (1 und ≈ 8 gr), lo que hundía el
+    indicador muy por debajo de la realidad porque en la práctica las operarias
+    no reportan en una sola unidad de medida. Mientras no se estandarice el
+    reporte en planta, `desecho` se suma crudo igual que `produccion` y
+    `clase_b`.
+
+    Efecto lateral bueno: Eficiencia ya sumaba el desecho crudo, así que ahora
+    los dos indicadores comparten por fin la misma convención.
     """
     q = db.query(
         RegistroProduccion.maquina,
@@ -443,9 +443,8 @@ def compute_calidad(
             continue
         buena = int(buena or 0)
         clase_b = int(clase_b or 0)
-        # desecho llega en Kg → normalizar a unidades (1 und ≈ 8 gr)
-        desecho_kg = float(desecho or 0)
-        desecho_und = round(desecho_kg * 1000.0 / GRAMOS_POR_UNIDAD_DESECHO)
+        # Sin conversión: el desecho se cuenta en unidades, igual que el resto.
+        desecho_und = int(desecho or 0)
         total = buena + clase_b + desecho_und
         if total <= 0:
             continue
@@ -456,7 +455,6 @@ def compute_calidad(
             produccion_buena=buena,
             clase_b=clase_b,
             desecho=desecho_und,
-            desecho_kg=round(desecho_kg, 2),
             produccion_total=total,
             calidad_pct=calidad_pct,
         ))

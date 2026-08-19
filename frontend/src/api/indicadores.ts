@@ -31,7 +31,6 @@ export interface MaquinaValor {
   produccion_buena?: number | null
   clase_b?: number | null
   desecho?: number | null
-  desecho_kg?: number | null
   produccion_total?: number | null
   total_ops?: number | null
   ops_atrasadas?: number | null

@@ -7,18 +7,19 @@ import {
 import {
   BarChart3, Target, Gauge, Zap, ShieldCheck, TrendingUp, Layers, Table2,
   Loader2, AlertCircle, CheckCircle2, Clock, PackageCheck, Activity,
-  LayoutDashboard, type LucideIcon,
+  LayoutDashboard, Grid3x3, type LucideIcon,
 } from 'lucide-react'
 import {
   fetchIndicador, fetchOpsTasaServicio,
   type KpiKey, type IndicadorData, type MaquinaValor, type OpTasaServicio, type EstadoOp,
 } from '../api/indicadores'
-import { fetchRanking, fetchTendencia, type FiltroAnalitica } from '../api/analitica'
+import { fetchHeatmap, fetchRanking, fetchTendencia, type FiltroAnalitica } from '../api/analitica'
 import { getMaquinas, getRutasSiesa } from '../api/config'
 import CapacidadesPanel from '../components/CapacidadesPanel'
 import ResumenPanel from '../components/analitica/ResumenPanel'
 import ChartCard, { EstadoVacio } from '../components/analitica/ChartCard'
 import TendenciaChart, { TablaTendencia } from '../components/analitica/TendenciaChart'
+import HeatmapMaquinas from '../components/analitica/HeatmapMaquinas'
 import { TopCriticas, TopMejores } from '../components/analitica/RankingPanel'
 import { colorPorValor } from '../components/analitica/viz'
 
@@ -73,7 +74,7 @@ const TABS: TabDef[] = [
     label: 'Calidad',
     Icon: ShieldCheck,
     accent: 'text-cyan-600 bg-cyan-100',
-    description: 'Buenas / (buenas + clase B + desecho). Desecho en Kg normalizado a und (1 und ≈ 8 gr)',
+    description: 'Buenas / (buenas + clase B + desecho). Todo en unidades, sin conversión',
   },
   {
     key: 'capacidad',
@@ -126,7 +127,6 @@ function getColumns(kpi: KpiKey): ColDef[] {
   if (kpi === 'calidad') return [
     { key: 'buena', label: 'Buena (und)', render: m => m.produccion_buena?.toLocaleString() ?? '—', align: 'right' },
     { key: 'claseb', label: 'Clase B (und)', render: m => m.clase_b?.toLocaleString() ?? '—', align: 'right' },
-    { key: 'desecho_kg', label: 'Desecho (Kg)', render: m => m.desecho_kg?.toLocaleString(undefined, { maximumFractionDigits: 2 }) ?? '—', align: 'right' },
     { key: 'desecho', label: 'Desecho (und)', render: m => m.desecho?.toLocaleString() ?? '—', align: 'right' },
     { key: 'total', label: 'Total (und)', render: m => m.produccion_total?.toLocaleString() ?? '—', align: 'right' },
   ]
@@ -185,7 +185,14 @@ export default function Indicadores() {
 
   const ranking = useQuery({
     queryKey: ['analitica', 'ranking', activeTab, mes, ytd, maquinaId, rutaId],
-    queryFn: () => fetchRanking(filtro, activeTab as KpiKey, 10, 3),
+    queryFn: () => fetchRanking(filtro, activeTab as KpiKey, 10, 10),
+    enabled: isKpiTab,
+    staleTime: 300_000,
+  })
+
+  const heatmap = useQuery({
+    queryKey: ['analitica', 'heatmap', activeTab, mes, ytd, maquinaId, rutaId],
+    queryFn: () => fetchHeatmap(filtro, activeTab as KpiKey, ytd ? 'mes' : 'semana'),
     enabled: isKpiTab,
     staleTime: 300_000,
   })
@@ -594,6 +601,23 @@ export default function Indicadores() {
             <TopCriticas data={ranking.data} />
           </>
         )}
+
+        {/* Sección 7: Mapa de calor + carga por máquina */}
+        <ChartCard
+          titulo={`Mapa de calor · ${tab.label}`}
+          Icon={Grid3x3}
+          meta={heatmap.data ? `${heatmap.data.filas.length} máquinas` : undefined}
+          refrescando={heatmap.isFetching && !heatmap.isLoading}
+          nota="El panel derecho es el contrapeso del indicador: la carga que mueve cada máquina en el período. Un mismo porcentaje no cuesta lo mismo en una máquina cargada que en una casi parada."
+        >
+          {heatmap.isLoading ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-slate-400 text-sm">
+              <Loader2 size={16} className="animate-spin" /> Construyendo matriz…
+            </div>
+          ) : heatmap.data ? (
+            <HeatmapMaquinas data={heatmap.data} />
+          ) : <EstadoVacio />}
+        </ChartCard>
 
         {/* Sección 7: Listado de OPs — solo en tasa_servicio */}
         {activeTab === 'tasa_servicio' && (

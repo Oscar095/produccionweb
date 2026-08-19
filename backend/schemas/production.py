@@ -118,8 +118,7 @@ class MaquinaCalidadOut(BaseModel):
     maquina_nombre: Optional[str] = None
     produccion_buena: int          # produccion
     clase_b: int
-    desecho: int                   # desecho normalizado a unidades (desde Kg)
-    desecho_kg: float = 0.0        # desecho original en Kg
+    desecho: int                   # unidades, tal como se reporta (sin convertir)
     produccion_total: int          # produccion + clase_b + desecho (todo en und)
     calidad_pct: float
 

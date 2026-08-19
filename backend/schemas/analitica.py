@@ -230,6 +230,12 @@ class FilaHeatmapOut(BaseModel):
     valores: List[Optional[float]]
     promedio: float
     base_horas: float = 0.0
+    # Carga de trabajo del período: el contrapeso del KPI. Un 40% en una máquina
+    # que mueve el 15% de la planta no es lo mismo que en una casi parada.
+    carga: float = 0.0
+    carga_pct: float = 0.0            # % de la carga total de planta
+    impacto_unidades: float = 0.0     # lo que cuesta la brecha contra la meta
+    sin_capacidad: bool = False       # capacidad_hora = 0 o calcula_capacidad = False
 
 
 class HeatmapOut(BaseModel):
@@ -238,3 +244,6 @@ class HeatmapOut(BaseModel):
     meta: Optional[float] = None
     buckets: List[BucketOut]
     filas: List[FilaHeatmapOut]
+    carga_label: str = "Capacidad del período"
+    carga_unidad: str = "und"
+    carga_total: float = 0.0

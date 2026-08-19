@@ -111,7 +111,7 @@ export default function ResumenPanel({ filtro }: { filtro: FiltroAnalitica }) {
   })
   const ranking = useQuery({
     queryKey: ['analitica', 'ranking', kpiFoco, ...clave],
-    queryFn: () => fetchRanking(filtro, kpiFoco, 10, 3),
+    queryFn: () => fetchRanking(filtro, kpiFoco, 10, 10),
     staleTime: STALE,
   })
   const participacion = useQuery({
@@ -186,12 +186,12 @@ export default function ResumenPanel({ filtro }: { filtro: FiltroAnalitica }) {
               titulo="Volúmenes del período"
               Icon={Boxes}
               meta={`${vol.n_maquinas} máquinas · ${vol.n_registros} registros · ${vol.dias_con_registro} días-máquina`}
-              nota="El desecho se muestra tal como se registra. Calidad lo normaliza a unidades (1 und ≈ 8 gr) y Eficiencia lo suma crudo — dos convenciones distintas sobre la misma columna, conservadas para que estas cifras cuadren con cada tab."
+              nota="Todo se cuenta en unidades: el desecho se suma tal como lo reportan las operarias, sin conversión desde Kg. Calidad y Eficiencia comparten la misma convención."
             >
               <div className="grid gap-3 grid-cols-2 md:grid-cols-4 xl:grid-cols-7">
                 <Tile label="Buenas" valor={fmtNum(vol.produccion_buena)} sub="und" />
                 <Tile label="Clase B" valor={fmtNum(vol.clase_b)} sub="und" />
-                <Tile label="Desecho" valor={fmtNum(vol.desecho_raw)} sub={`≈ ${fmtNum(vol.desecho_und)} und`} />
+                <Tile label="Desecho" valor={fmtNum(vol.desecho_raw)} sub="und" />
                 <Tile label="Teórica" valor={fmtNum(vol.produccion_teorica)} sub="und capacidad" />
                 <Tile label="Hrs operativas" valor={fmtHoras(vol.horas_operativas)} />
                 <Tile label="Hrs parada" valor={fmtHoras(vol.horas_parada)} />
