@@ -41,7 +41,7 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
 - **Database:** `backend/database.py` — parses ADO.NET `CONN_STRING_SQL` env var, builds SQLAlchemy URL for Azure SQL with `pyodbc` + ODBC Driver 18. Exports `engine`, `SessionLocal`, `get_db` and `Base`.
 - **Auth:** `backend/auth.py` — JWT (HS256, 8h expiry), bcrypt password hashing, `get_current_user` dependency, `require_roles()` factory. JWT `SECRET_KEY` must be changed in production.
 - **Models:**
-  - `backend/models/planning.py` — writable tables (`planeacion.*`): `Usuario`, `Rol`, `RolPermiso`, `Asignacion`, `ParadaProgramada`, `ResumenSemanal`, `RutaSiesa`, `KanbanPrioridad`.
+  - `backend/models/planning.py` — writable tables (`planeacion.*`): `Usuario`, `Rol`, `RolPermiso`, `Asignacion`, `ParadaProgramada`, `ResumenSemanal`, `RutaSiesa`, `KanbanPrioridad`, `MetaKPI`, `OpCierre`, `TurnoProgramado`.
   - `backend/models/production.py` — read-only `dbo.*`: `CentroCostos`, `Maquina`, `OpNumero`, `RegistroProduccion`, `PersonalPlanta`.
   - `backend/models/maintenance.py` — read-only `dbo.*` for maintenance.
 - **Schemas:** `backend/schemas/` — Pydantic v2 models per module (`auth`, `gantt`, `production`, `planning`, `maintenance`, `reports`, `roles`, `config`, `koski_ia`).
@@ -59,14 +59,17 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
   - `gantt_service.py` — assembles tasks (asignaciones + paradas + tickets) for Gantt.
   - `planning_engine.py` — capacity and feasibility calculations.
   - `report_service.py` — weekly summary + PDF generation (reportlab).
-  - `working_hours.py` — operative-hour math; plant runs 24h Mon–Fri, weekends excluded.
+  - `working_hours.py` — operative-hour math for Gantt/planning (24h Mon–Fri, weekends excluded). NOT used by the KPIs.
+  - `oee_base.py` — single source of Disponibilidad, Rendimiento, Calidad, OEE, Utilización and TEEP (see *OEE and plant KPIs* below).
+  - `indicadores_service.py` / `analitica_service.py` — KPI aggregation on top of `oee_base` + Tasa de Servicio.
+  - `produccion_service.py` — production indicators (`GET /api/analitica/produccion`, Indicadores → Producción tab): daily by shift, cumulative vs. the previous period at the same cut-off, run-rate projection, by process (cost center), machine, operator and shift leader. Per-person Rendimiento = units ÷ Σ(capacity × run hours of the machine-shifts they reported), run hours from `HechoDia.horas_marcha_turno`, split by reported units when several people reported in one machine-shift. Plant totals mix process stages (Punching cuts parts that forming counts again), so the tab has a Process filter.
   - `koski_ia_service.py` — Anthropic Claude agentic loop (anthropic SDK) with hybrid model (Haiku fast / Sonnet deep) and the `gerente-procesos` skill embedded in a cacheable system block.
   - `koski_ia_tools.py` — tool implementations + `ANTHROPIC_TOOLS` exposed to Claude (input_schema format).
 
 ### Frontend — React 18 + TypeScript + Vite
 - **State:** `frontend/src/store/auth.ts` — Zustand store. JWT and `permisos` map (`{[modulo]: {ver, crear, editar, eliminar}}`) live in `localStorage` (`kos_token`, `kos_user`).
 - **API clients:** `frontend/src/api/` — axios per module via `client.ts` base. The chat module uses native `fetch` + `ReadableStream` for SSE (`koski_ia.ts`); axios doesn't support streaming response bodies.
-- **Pages** (`frontend/src/pages/`): `Login`, `Dashboard`, `Gantt`, `Planning`, `Orders`, `Maintenance`, `Reports`, `Usuarios`, `Configuracion`, `Chat`.
+- **Pages** (`frontend/src/pages/`): `Login`, `Dashboard`, `Gantt`, `Planning`, `ProgramacionTurnos`, `Orders`, `Maintenance`, `Reports`, `Indicadores`, `Usuarios`, `Configuracion`, `Chat`, `KioskTV`.
 - **Layout:** `frontend/src/components/Layout.tsx` — sidebar nav with `NAV` array; each entry has `modulo` key matching a permission key. Items are filtered by `user.permisos[modulo].ver`.
 - **Data fetching:** TanStack React Query for axios calls. Chat uses `useState` + `fetch` directly (streaming).
 - **UI:** Tailwind CSS + lucide-react icons + Recharts (charts) + @dnd-kit (drag & drop in Planning board) + custom SVG Gantt.
@@ -92,6 +95,18 @@ Backend enforcement: `Depends(require_roles("Administrador", "Supervisor"))` on 
 The `MODULOS` list in `backend/routers/roles.py` is the source of truth for what modules can be permissioned. Current set: `dashboard`, `ordenes`, `gantt`, `planeacion`, `mantenimiento`, `reportes`, `usuarios`, `configuracion`, `koski_ia`.
 
 ## Modules
+
+### OEE and plant KPIs (`services/oee_base.py`)
+- **Single calculation.** `/api/indicadores`, `/api/analitica`, `/api/production/equipment-*` and the Koski IA tools all read the facts built by `oee_base.cargar_base()`. Never compute KPI hours elsewhere.
+- **Shifts and production day.** T1 06–14, T2 14–22, T3 22–06. The production day runs 06:00 → 06:00, so the Friday night shift (reported Saturday ≈05:00) belongs to Friday. A production record belongs to the shift containing its timestamp.
+- **Planned time.** `planeacion.turnos_programados` (one row = one programmed shift; page `/turnos`, endpoints `GET/PUT /api/planning/turnos`, edit permission `planeacion.puede_editar`). A week with ≥1 row is "programmed": planned = programmed ∪ shifts with production, and a closed programmed shift with no production counts its unexplained hours as downtime "Sin reporte"; an open programmed shift with no production does not count yet (production is reported at shift end), except the hours of a ticket already open in it. A week with no rows falls back to shifts with production + ticket hours in standard-template shifts without production.
+- **Formulas** (only machines with configured capacity — one universe for all KPIs): OEE = D × R × Q = good units ÷ (capacity × planned hours); Rendimiento is measured on run time (planned − downtime), never on planned time, otherwise downtime is charged twice. Global D is capacity-weighted so D × R × Q matches. Utilización = planned ÷ standard template (Mon–Fri 3 shifts + Sat T1); TEEP = OEE × Utilización. The metas key `eficiencia` now means Rendimiento.
+- **Downtime.** Tickets (not cancelled) intersected with planned shifts; overlapping tickets counted once; a ticket contributes at most `MAX_DIAS_TICKET` (31) days and is loaded with that lookback, which makes a month computed alone equal to the same month inside a YTD bundle. Planned maintenance (`paradas_programadas.tipo = preventivo`, tickets with asunto preventivo/lubricación) is removed from planned time only in shifts without production (Jan–Mar 2026 has lubrication tickets left open ~75 days).
+- **Capacity.** The OEE uses the NOMINAL capacity (machine speed without stops) from `planeacion.capacidad_nominal` (Configuración → Máquinas, field "Capacidad nominal OEE"). `dbo.maquinas.capacidad_hora` is a standard that already discounts stops; Planning/Gantt keep using it, and the OEE falls back to it only while a machine has no nominal (`MaquinaInfo.capacidad_nominal=False`, shown as "(estándar)" in the Rendimiento table).
+- **Downtime cap.** In a shift with production, downtime ≤ 8 h − production ÷ capacity (production requires that minimum run time; tickets often stay open after restart). The Pareto receives the capped hours.
+- Rendimiento > 100 % that survives the cap means the capacity used is too low (usually a machine still on the standard).
+- **Availability by cause.** Each ticket's downtime carries a cause from its asunto (`causa_de_asunto`: Mantenimiento → maintenance, Cambio de Referencia → changeover, anything else → other), plus "Sin reporte". Points lost per cause are capacity-weighted like D, so 100 − Σ points = D. `GET /api/indicadores/disponibilidad` returns them in `desglose`; the per-machine rows carry the hours per cause.
+- **Maintenance availability** (`disponibilidad_mant`, meta key `disponibilidad_mant`) = (demand − maintenance downtime) ÷ demand, demand = planned − sin reporte (shifts where the machine produced or had a ticket). It is the maintenance department's KPI; it is not part of D × R × Q. No demand → no value ("—"), never 0 or 100.
 
 ### Koski IA (AI chat assistant)
 - **Stack:** Anthropic Claude via the official `anthropic` Python SDK, integrated directly into the FastAPI backend (no n8n, no separate orchestrator). Hybrid model selection per request: `mode="fast"` → Claude Haiku 4.5 (operational chat), `mode="deep"` → Claude Sonnet 4.6 (deep analysis with the `gerente-procesos` skill).

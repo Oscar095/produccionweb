@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime, timedelta
 from typing import List, Optional
 import httpx
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from auth import get_current_user, require_roles, require_permiso
 from models.production import Maquina, OpNumero
-from models.planning import Asignacion, ParadaProgramada, Usuario, KanbanPrioridad, KanbanCheck, RutaSiesa
+from models.planning import Asignacion, ParadaProgramada, Usuario, KanbanPrioridad, KanbanCheck, RutaSiesa, TurnoProgramado
 from schemas.planning import (
     AsignacionCreate, AsignacionUpdate, AsignacionOut,
     PrioridadBulkItem, SuspenderOrdenIn,
@@ -17,6 +18,7 @@ from schemas.planning import (
     KanbanColumnaOut, KanbanOrdenOut, KanbanBulkPrioridadIn,
     KanbanCheckOut, KanbanCheckToggleIn,
     OpAbiertaOut, CerrarMasivoIn, CerrarMasivoOut,
+    SemanaTurnosIn, SemanaTurnosOut, MaquinaTurnosOut,
 )
 from services.planning_engine import get_capacidad_semana, get_feasibility
 from services.working_hours import add_operative_hours
@@ -791,3 +793,131 @@ def delete_parada(
     db.delete(p)
     db.commit()
     return {"ok": True}
+
+
+# ── Programación de turnos (base de tiempo del OEE) ─────────
+#
+# Planeación programa cada semana qué turnos corre cada máquina. Es la base del
+# tiempo planificado de Disponibilidad, Rendimiento, OEE, Utilización y TEEP
+# (services/oee_base.py). Una semana sin ninguna fila se calcula con turnos
+# deducidos de la producción y los tickets.
+
+def _maquinas_programables(db: Session) -> list:
+    """Máquinas que entran al OEE: con capacidad y estado distinto de 'no disponible'."""
+    from models.maintenance import EstadoMaquina
+    from models.production import CentroCostos
+
+    filas = (
+        db.query(Maquina, CentroCostos.centro)
+        .join(EstadoMaquina, EstadoMaquina.Id == Maquina.estado)
+        .outerjoin(CentroCostos, CentroCostos.Id == Maquina.centro_costos_id)
+        .filter(
+            func.lower(cast(EstadoMaquina.estado_descripcion, String(200))) != "no disponible",
+            Maquina.calcula_capacidad == True,  # noqa: E712
+            Maquina.capacidad_hora > 0,
+        )
+        .all()
+    )
+    def _natural(texto: str) -> list:
+        # "7 OZ 3" antes que "12 OZ 3"
+        return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", (texto or "").strip().lower())]
+
+    filas.sort(key=lambda f: ((f[1] or "~").strip().lower(), _natural(f[0].nombre)))
+    return filas
+
+
+def _semana_turnos(db: Session, lunes) -> SemanaTurnosOut:
+    from models.production import RegistroProduccion
+    from services.oee_base import dia_productivo, inicio_dia_productivo, turno_de
+
+    dias = [lunes + timedelta(days=i) for i in range(7)]
+    prog_rows = (
+        db.query(TurnoProgramado.maquina_id, TurnoProgramado.fecha, TurnoProgramado.turno)
+        .filter(TurnoProgramado.fecha >= dias[0], TurnoProgramado.fecha <= dias[-1])
+        .all()
+    )
+    programados: dict[int, dict[str, set[int]]] = {}
+    for mid, f, t in prog_rows:
+        programados.setdefault(mid, {}).setdefault(f.isoformat(), set()).add(int(t))
+
+    registros = (
+        db.query(RegistroProduccion.maquina, RegistroProduccion.fecha)
+        .filter(
+            RegistroProduccion.fecha >= inicio_dia_productivo(dias[0]),
+            RegistroProduccion.fecha < inicio_dia_productivo(dias[-1] + timedelta(days=1)),
+        )
+        .all()
+    )
+    con_registro: dict[int, dict[str, set[int]]] = {}
+    for mid, ts in registros:
+        if mid is None or ts is None:
+            continue
+        con_registro.setdefault(mid, {}).setdefault(dia_productivo(ts).isoformat(), set()).add(turno_de(ts))
+
+    maquinas = [
+        MaquinaTurnosOut(
+            maquina_id=m.Id,
+            maquina_nombre=m.nombre,
+            centro=centro,
+            capacidad_hora=m.capacidad_hora or 0,
+            programados={k: sorted(v) for k, v in programados.get(m.Id, {}).items()},
+            con_registro={k: sorted(v) for k, v in con_registro.get(m.Id, {}).items()},
+        )
+        for m, centro in _maquinas_programables(db)
+    ]
+    return SemanaTurnosOut(
+        semana_inicio=dias[0],
+        dias=dias,
+        programada=bool(prog_rows),
+        total_turnos=len(prog_rows),
+        maquinas=maquinas,
+    )
+
+
+def _lunes(d) -> "date":
+    return d - timedelta(days=d.weekday())
+
+
+@router.get("/turnos", response_model=SemanaTurnosOut)
+def get_turnos_semana(
+    semana: Optional[str] = Query(default=None, description="Cualquier día de la semana (YYYY-MM-DD). Default: semana actual."),
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+):
+    """Turnos programados de la semana por máquina, junto con los turnos que sí reportaron producción."""
+    try:
+        base = datetime.fromisoformat(semana).date() if semana else datetime.now().date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Parámetro 'semana' debe tener formato YYYY-MM-DD")
+    return _semana_turnos(db, _lunes(base))
+
+
+@router.put("/turnos", response_model=SemanaTurnosOut)
+def guardar_turnos_semana(
+    body: SemanaTurnosIn,
+    db: Session = Depends(get_db),
+    current_user: Usuario = Depends(require_permiso("planeacion", "puede_editar")),
+):
+    """
+    Reemplaza la programación completa de la semana. Enviar la lista vacía deja la
+    semana sin programar (el OEE vuelve a deducir los turnos de la producción).
+    """
+    lunes = _lunes(body.semana_inicio)
+    domingo = lunes + timedelta(days=6)
+
+    validas = {m.Id for m, _c in _maquinas_programables(db)}
+    nuevos: set[tuple[int, "date", int]] = set()
+    for t in body.turnos:
+        if not (lunes <= t.fecha <= domingo):
+            raise HTTPException(status_code=400, detail=f"La fecha {t.fecha} no pertenece a la semana del {lunes}")
+        if t.maquina_id not in validas:
+            raise HTTPException(status_code=400, detail=f"La máquina {t.maquina_id} no es programable (sin capacidad o no disponible)")
+        nuevos.add((t.maquina_id, t.fecha, t.turno))
+
+    db.query(TurnoProgramado).filter(
+        TurnoProgramado.fecha >= lunes, TurnoProgramado.fecha <= domingo,
+    ).delete(synchronize_session=False)
+    for mid, f, tu in sorted(nuevos):
+        db.add(TurnoProgramado(maquina_id=mid, fecha=f, turno=tu, created_by=current_user.id))
+    db.commit()
+    return _semana_turnos(db, lunes)

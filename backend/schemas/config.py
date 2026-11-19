@@ -51,6 +51,7 @@ class MaquinaCreate(BaseModel):
     estado_id: int
     rutas_siesa_id: Optional[int] = None
     calcula_capacidad: bool = True
+    capacidad_nominal_hora: Optional[int] = None   # base del OEE; vacío = usa capacidad_hora
 
 
 class MaquinaUpdate(BaseModel):
@@ -60,6 +61,7 @@ class MaquinaUpdate(BaseModel):
     estado_id: Optional[int] = None
     rutas_siesa_id: Optional[int] = None
     calcula_capacidad: Optional[bool] = None
+    capacidad_nominal_hora: Optional[int] = None   # > 0 guarda · 0 la borra · None no la toca
 
 
 class MaquinaOut(BaseModel):
@@ -73,6 +75,7 @@ class MaquinaOut(BaseModel):
     rutas_siesa_id: Optional[int] = None
     rutas_siesa_nombre: Optional[str] = None
     calcula_capacidad: bool = True
+    capacidad_nominal_hora: Optional[int] = None   # planeacion.capacidad_nominal (OEE)
 
     model_config = {"from_attributes": True}
 

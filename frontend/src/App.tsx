@@ -14,6 +14,7 @@ import Configuracion from './pages/Configuracion'
 import Chat from './pages/Chat'
 import Indicadores from './pages/Indicadores'
 import KioskTV from './pages/KioskTV'
+import ProgramacionTurnos from './pages/ProgramacionTurnos'
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 60_000, retry: 1 } },
@@ -41,6 +42,7 @@ export default function App() {
           <Route path="/dashboard"   element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
           <Route path="/gantt"       element={<ProtectedRoute><Gantt /></ProtectedRoute>} />
           <Route path="/planning"    element={<ProtectedRoute><Planning /></ProtectedRoute>} />
+          <Route path="/turnos"      element={<ProtectedRoute><ProgramacionTurnos /></ProtectedRoute>} />
           <Route path="/maintenance" element={<ProtectedRoute><Maintenance /></ProtectedRoute>} />
           <Route path="/reports"     element={<ProtectedRoute><Reports /></ProtectedRoute>} />
           <Route path="/orders"      element={<ProtectedRoute><Orders /></ProtectedRoute>} />

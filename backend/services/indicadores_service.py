@@ -1,255 +1,88 @@
 """
 Cálculos centralizados de los indicadores de planta:
-Tasa de Servicio, Disponibilidad, Eficiencia, Calidad y OEE (compuesto = D×R×Q).
+Tasa de Servicio, Disponibilidad, Rendimiento (clave histórica «eficiencia»),
+Calidad, OEE, Utilización y TEEP.
 
-Cada función recibe (db, inicio, fin, maquina_id=None) y devuelve el valor
-global del período además del desglose por máquina.
+Disponibilidad, Rendimiento, Calidad y OEE se calculan sobre los hechos de
+`services.oee_base` — ver allí la regla de turnos, el día productivo
+(06:00 → 06:00), el tiempo planificado y las fórmulas. Resumen:
 
-Regla horaria de planta — Eficiencia y Disponibilidad comparten la MISMA base
-por máquina (vía _actividad_por_maquina): SOLO los días que la máquina trabajó
-según dbo.registro_produccion. Horas operativas de cada día trabajado:
-  Lun     → HORAS_LUNES (18 h, producción arranca 06:00)
-  Mar-Vie → 24 h/día
-  Sáb     → HORAS_SABADO (8 h)
-  Dom     → HORAS_DOMINGO_SI_TRABAJA (8 h) SOLO si la máquina registró producción
+    OEE = D × R × Q = unidades buenas ÷ (capacidad × horas planificadas)
+    Rendimiento = producción ÷ (capacidad × horas de marcha)
 
-Las paradas de mantenimiento de Disponibilidad se acotan a esos días trabajados
-(_horas_parada_en_dias). working_hours.operative_hours_between sigue en uso para
-los cálculos de Gantt/planeación (L-V 24h). No se modifica.
+El Rendimiento se mide sobre el tiempo de marcha (planificado − paradas). Antes se
+medía sobre el tiempo planificado y el OEE cobraba cada parada dos veces.
+
+Los cuatro indicadores usan el mismo universo: máquinas con capacidad configurada
+y estado distinto de «no disponible».
 """
 from __future__ import annotations
 
-from calendar import monthrange
 from datetime import datetime, timedelta, date
+from calendar import monthrange
 from typing import Optional, List, Tuple
 
-from sqlalchemy import func, cast, String
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from sqlalchemy import Date as SADate
 
 from models.production import OpNumero, RegistroProduccion, Maquina
-from models.maintenance import SolicitudMantenimiento
 from schemas.production import (
     MaquinaAvailabilityOut, MaquinaEficienciaOut, MaquinaCalidadOut,
     MaquinaOEEOut,
 )
-from services.working_hours import operative_hours_between
-
-# Horario oficial de planta
-HORA_INICIO_LUNES: int = 6        # producción arranca a las 06:00 los lunes
-HORAS_LUNES: float = 24.0 - HORA_INICIO_LUNES   # = 18h
-HORAS_SABADO: float = 8.0
-HORAS_DOMINGO_SI_TRABAJA: float = 8.0
-
-# Estados de dbo.solicitudes_mantenimiento (dbo.estados_solicitudes_mantenimiento)
-ESTADO_EN_PROCESO: int = 1
-ESTADO_SOLUCIONADO: int = 2
-ESTADO_CANCELADO: int = 3
+from services.oee_base import (
+    BaseOEE, KpiSet, cargar_base, celdas, kpis, kpis_por_maquina, tiene_base,
+    ESTADO_CANCELADO, ESTADO_EN_PROCESO, ESTADO_SOLUCIONADO,  # noqa: F401  (re-export)
+)
 
 
-def _horas_operativas_dia(d: date, tuvo_registros: bool) -> float:
-    """Lunes → 18h (06:00-24:00), Mar-Vie → 24h, Sáb → 8h, Dom → 8h si trabajó."""
-    wd = d.weekday()
-    if wd == 0:
-        return HORAS_LUNES
-    if wd <= 4:
-        return 24.0
-    if wd == 5:
-        return HORAS_SABADO
-    return HORAS_DOMINGO_SI_TRABAJA if tuvo_registros else 0.0
+# ── helpers ─────────────────────────────────────────────────
 
-
-# ── helpers internos ────────────────────────────────────────
-
-def _horas_parada_en_dias(
-    fecha_ini: datetime, cierre: datetime, dias_validos: set[date]
-) -> float:
-    """
-    Horas L-V de [fecha_ini, cierre) que caen en días presentes en `dias_validos`.
-    Variante de operative_hours_between que además exige que la máquina haya
-    trabajado ese día (día con registro de producción), para no descontar paradas
-    de días que no entran en la base de disponibilidad.
-    """
-    if cierre <= fecha_ini:
-        return 0.0
-    total = 0.0
-    cursor = fecha_ini
-    while cursor < cierre:
-        end_of_day = (cursor + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        chunk_end = min(cierre, end_of_day)
-        d = cursor.date()
-        if d.weekday() <= 4 and d in dias_validos:   # L-V y la máquina trabajó ese día
-            total += (chunk_end - cursor).total_seconds() / 3600.0
-        cursor = chunk_end
-    return total
-
-
-def _fin_del_dia(dt: datetime) -> datetime:
-    """00:00 del día siguiente (fin exclusivo del día calendario de `dt`)."""
-    return (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-
-
-def _filtrar_maquina(q, columna, maquina_id: Optional[int], maquina_ids=None):
-    """
-    Aplica el filtro de máquina a una query. `maquina_id` filtra una sola máquina;
-    `maquina_ids` un conjunto (lo usa el filtro por ruta, que puede abarcar varias).
-    Un conjunto vacío no debe devolver "todo", sino nada.
-    """
-    if maquina_id is not None:
-        return q.filter(columna == maquina_id)
-    if maquina_ids is not None:
-        return q.filter(columna.in_(list(maquina_ids) or [-1]))
-    return q
-
-
-def _horas_parada_por_maquina(
-    db: Session,
-    inicio: datetime,
-    fin: datetime,
-    maquina_id: Optional[int] = None,
-    dias_validos: Optional[dict[int, set[date]]] = None,
-    maquina_ids=None,
-) -> dict[int, float]:
-    """
-    Horas hábiles (L-V) de parada por máquina dentro de [inicio, fin]. Cuenta
-    sólo tickets cuyo inicio cae en el período (regla D; se descartan los arrastrados).
-
-    Cierre por ticket (evita que datos incompletos de AppSheet inflen la parada):
-      - Cancelado (estado 3): se descarta — no es una parada real.
-      - fecha_solucion presente: se usa (acotada a `fin`).
-      - Sin fecha_solucion + En proceso (estado 1): sigue abierto → se cuenta hasta `fin`.
-      - Sin fecha_solucion + cerrado sin fecha (Solucionado u otro): se cierra al FIN
-        DEL DÍA de inicio, no se estira hasta fin de mes.
-
-    Si se pasa `dias_validos` (fechas trabajadas por máquina), las paradas se
-    acotan a esos días — así numerador y denominador de disponibilidad comparten
-    la misma base de días.
-    """
-    q = db.query(
-        SolicitudMantenimiento.row_maquina,
-        SolicitudMantenimiento.fecha,
-        SolicitudMantenimiento.fecha_solucion,
-        SolicitudMantenimiento.row_estado,
-    ).filter(
-        SolicitudMantenimiento.fecha >= inicio,
-        SolicitudMantenimiento.fecha <= fin,
-    )
-    q = _filtrar_maquina(q, SolicitudMantenimiento.row_maquina, maquina_id, maquina_ids)
-
-    out: dict[int, float] = {}
-    for row_maquina, fecha_ini, fecha_fin, row_estado in q.all():
-        if row_maquina is None or fecha_ini is None:
-            continue
-        if row_estado == ESTADO_CANCELADO:
-            continue
-        if fecha_fin is not None:
-            cierre = min(fecha_fin, fin)
-        elif row_estado == ESTADO_EN_PROCESO:
-            cierre = fin                                    # genuinamente abierto
-        else:
-            cierre = min(_fin_del_dia(fecha_ini), fin)      # cerrado sin fecha → fin del día
-        if cierre <= fecha_ini:
-            continue
-        if dias_validos is not None:
-            horas = _horas_parada_en_dias(
-                fecha_ini, cierre, dias_validos.get(row_maquina, set())
-            )
-        else:
-            horas = operative_hours_between(fecha_ini, cierre)
-        out[row_maquina] = out.get(row_maquina, 0.0) + horas
-    return out
-
-
-def _actividad_por_maquina(
+def _base(
     db: Session,
     inicio: datetime,
     fin: datetime,
     maquina_id: Optional[int] = None,
     maquina_ids=None,
-) -> dict[int, tuple[int, float, set[date]]]:
-    """
-    Por cada máquina con registros en el período devuelve
-    (días, horas_operativas, fechas_trabajadas).
-    Días: conteo de días-calendario distintos con producción (incluye S/D si trabajó).
-    Horas: suma aplicando _horas_operativas_dia — L-V 24h, Sáb 8h, Dom 8h si trabajó.
-    Fechas: conjunto de días-calendario con producción (base común para Eficiencia y
-    Disponibilidad, y para acotar las paradas a los días que la máquina trabajó).
-    """
-    q = db.query(
-        RegistroProduccion.maquina,
-        cast(RegistroProduccion.fecha, SADate).label("fecha_dia"),
-    ).filter(
-        RegistroProduccion.fecha >= inicio,
-        RegistroProduccion.fecha <= fin,
-    )
-    q = _filtrar_maquina(q, RegistroProduccion.maquina, maquina_id, maquina_ids)
-
-    horas: dict[int, float] = {}
-    fechas: dict[int, set[date]] = {}
-    for mid, fecha_dia in q.distinct().all():
-        if mid is None or fecha_dia is None:
-            continue
-        d = fecha_dia if isinstance(fecha_dia, date) else fecha_dia.date()
-        fechas.setdefault(mid, set()).add(d)
-        horas[mid] = horas.get(mid, 0.0) + _horas_operativas_dia(d, True)
-
-    return {mid: (len(fechas[mid]), horas[mid], fechas[mid]) for mid in fechas}
+) -> BaseOEE:
+    return cargar_base(db, inicio, fin, maquina_id=maquina_id, maquina_ids=maquina_ids)
 
 
-def _nombres_maquinas(db: Session, ids: list[int]) -> dict[int, str]:
-    if not ids:
-        return {}
-    return {
-        m.Id: m.nombre
-        for m in db.query(Maquina.Id, Maquina.nombre).filter(Maquina.Id.in_(ids)).all()
-    }
+def _agregados(base: BaseOEE) -> tuple[KpiSet, dict[int, KpiSet]]:
+    cs = celdas(base, lambda _d: "T")
+    return kpis(cs), kpis_por_maquina(cs)
 
 
-def _maquinas_universo(
-    db: Session,
-    inicio: datetime,
-    fin: datetime,
-    maquina_id: Optional[int] = None,
-    maquina_ids=None,
-) -> list[Maquina]:
-    """
-    Universo de máquinas a evaluar: las que tuvieron actividad (registros de
-    producción o tickets de mantenimiento) dentro de [inicio, fin]. Esto evita
-    que máquinas inactivas/obsoletas inflen el global con 100% disp. + 0% efic.
-    Si se pasa maquina_id, devuelve esa máquina sin importar actividad.
-    """
-    if maquina_id is not None:
-        return db.query(Maquina).filter(Maquina.Id == maquina_id).all()
-
-    q_prod = db.query(RegistroProduccion.maquina).filter(
-        RegistroProduccion.fecha >= inicio, RegistroProduccion.fecha <= fin
-    )
-    q_par = db.query(SolicitudMantenimiento.row_maquina).filter(
-        SolicitudMantenimiento.fecha >= inicio, SolicitudMantenimiento.fecha <= fin
-    )
-    q_prod = _filtrar_maquina(q_prod, RegistroProduccion.maquina, None, maquina_ids)
-    q_par = _filtrar_maquina(q_par, SolicitudMantenimiento.row_maquina, None, maquina_ids)
-
-    ids_prod = {mid for (mid,) in q_prod.distinct().all() if mid is not None}
-    ids_paradas = {mid for (mid,) in q_par.distinct().all() if mid is not None}
-    ids = ids_prod | ids_paradas
-    if not ids:
-        return []
-    from models.maintenance import EstadoMaquina
-    return (
-        db.query(Maquina)
-        .join(EstadoMaquina, EstadoMaquina.Id == Maquina.estado)
-        .filter(
-            Maquina.Id.in_(ids),
-            func.lower(cast(EstadoMaquina.estado_descripcion, String(200))) != 'no disponible',
-        )
-        .all()
-    )
+def _nombre(base: BaseOEE, mid: int) -> Optional[str]:
+    info = base.maquinas.get(mid)
+    return info.nombre if info else None
 
 
 # ── Disponibilidad ──────────────────────────────────────────
+
+def filas_disponibilidad(base: BaseOEE, por_maq: dict[int, KpiSet]) -> list[MaquinaAvailabilityOut]:
+    out = [
+        MaquinaAvailabilityOut(
+            maquina_id=mid,
+            maquina_nombre=_nombre(base, mid),
+            dias_trabajados=k.dias_con_registro,
+            horas_disponibles=round(k.horas_planificadas, 1),
+            horas_parada=round(k.horas_parada, 1),
+            horas_sin_reporte=round(k.horas_sin_reporte, 1),
+            horas_parada_mant=round(k.horas_parada_mant, 1),
+            horas_parada_cambio=round(k.horas_parada_cambio, 1),
+            horas_parada_otra=round(k.horas_parada_otra, 1),
+            horas_mant_planificado=round(k.horas_mant_planificado, 1),
+            disponibilidad_pct=k.disponibilidad,
+            disponibilidad_mant_pct=(
+                k.disponibilidad_mant if tiene_base(k, "disponibilidad_mant") else None
+            ),
+        )
+        for mid, k in por_maq.items() if tiene_base(k, "disponibilidad")
+    ]
+    out.sort(key=lambda x: x.disponibilidad_pct)
+    return out
+
 
 def compute_disponibilidad(
     db: Session,
@@ -259,58 +92,49 @@ def compute_disponibilidad(
     maquina_ids=None,
 ) -> Tuple[float, List[MaquinaAvailabilityOut], float, float]:
     """
-    Disponibilidad = (horas_operativas − horas_parada) / horas_operativas, por máquina.
+    Disponibilidad = (horas planificadas − horas de parada) ÷ horas planificadas.
+    Por máquina en horas; el global se pondera por capacidad para que
+    D × R × Q cuadre con el OEE de planta.
 
-    Base = SOLO los días que la máquina trabajó según el reporte de producción
-    (la MISMA base que Eficiencia, vía _actividad_por_maquina): L-V 18/24h, Sáb 8h,
-    Dom 8h si trabajó. Las paradas de mantenimiento se acotan a esos mismos días, de
-    modo que numerador y denominador comparten la base de días.
+    Las horas de parada incluyen los tickets dentro de los turnos planificados y,
+    en semanas programadas, los turnos programados sin reporte. El mantenimiento
+    planificado no es parada: se descuenta del tiempo planificado.
 
-    Una máquina sin producción en el período no tiene base y se omite (queda alineada
-    con el universo de Eficiencia/Calidad). Limitación: un paro en un día con 0
-    producción no se refleja aquí — para esos outages de día completo el instrumento
-    es el Pareto de paradas, no este KPI.
-
-    Devuelve (valor_global_pct, por_maquina, horas_disp_total, horas_parada_total).
+    Devuelve (valor_global_pct, por_maquina, horas_planificadas, horas_parada).
     """
-    actividad = _actividad_por_maquina(db, inicio, fin, maquina_id, maquina_ids)
-    dias_validos = {mid: info[2] for mid, info in actividad.items()}
-    paradas = _horas_parada_por_maquina(db, inicio, fin, maquina_id, dias_validos, maquina_ids)
-    maquinas = _maquinas_universo(db, inicio, fin, maquina_id, maquina_ids)
-
-    por_maquina: list[MaquinaAvailabilityOut] = []
-    horas_disp_total = 0.0
-    horas_parada_total = 0.0
-
-    for m in maquinas:
-        info = actividad.get(m.Id)
-        if not info:
-            continue
-        dias_m, horas_op, _ = info
-        if horas_op <= 0:
-            continue
-        horas_parada = min(paradas.get(m.Id, 0.0), horas_op)
-        disp_pct = round(max(0.0, (horas_op - horas_parada) / horas_op) * 100, 1)
-        por_maquina.append(MaquinaAvailabilityOut(
-            maquina_id=m.Id,
-            maquina_nombre=m.nombre,
-            dias_trabajados=dias_m,
-            horas_disponibles=round(horas_op, 1),
-            horas_parada=round(horas_parada, 1),
-            disponibilidad_pct=disp_pct,
-        ))
-        horas_disp_total += horas_op
-        horas_parada_total += horas_parada
-
-    por_maquina.sort(key=lambda x: x.disponibilidad_pct)
-    valor_global = (
-        round((horas_disp_total - horas_parada_total) / horas_disp_total * 100, 1)
-        if horas_disp_total > 0 else 0.0
+    base = _base(db, inicio, fin, maquina_id, maquina_ids)
+    total, por_maq = _agregados(base)
+    return (
+        total.disponibilidad,
+        filas_disponibilidad(base, por_maq),
+        total.horas_planificadas,
+        total.horas_parada,
     )
-    return valor_global, por_maquina, horas_disp_total, horas_parada_total
 
 
-# ── Eficiencia (Rendimiento) ────────────────────────────────
+# ── Rendimiento (clave «eficiencia») ────────────────────────
+
+def filas_rendimiento(base: BaseOEE, por_maq: dict[int, KpiSet]) -> list[MaquinaEficienciaOut]:
+    out = []
+    for mid, k in por_maq.items():
+        if not tiene_base(k, "eficiencia"):
+            continue
+        info = base.maquinas[mid]
+        out.append(MaquinaEficienciaOut(
+            maquina_id=mid,
+            maquina_nombre=info.nombre,
+            dias_trabajados=k.dias_con_registro,
+            horas_operativas=round(k.horas_planificadas, 1),
+            horas_marcha=round(k.horas_marcha, 1),
+            capacidad_hora=info.capacidad_hora,
+            capacidad_nominal=info.capacidad_nominal,
+            produccion_real=k.produccion_real,
+            produccion_teorica=round(k.produccion_teorica_marcha, 1),
+            eficiencia_pct=k.eficiencia,
+        ))
+    out.sort(key=lambda x: x.eficiencia_pct)
+    return out
+
 
 def compute_eficiencia(
     db: Session,
@@ -320,70 +144,44 @@ def compute_eficiencia(
     maquina_ids=None,
 ) -> Tuple[float, List[MaquinaEficienciaOut], int, float]:
     """
-    Eficiencia = producción real / producción teórica.
-    producción real    = SUM(produccion + clase_b + desecho)
-    producción teórica = capacidad_hora × horas_operativas
+    Rendimiento = producción real ÷ (capacidad_hora × horas de marcha).
+    producción real = SUM(produccion + clase_b + desecho).
+    horas de marcha = horas planificadas − horas de parada.
 
-    horas_operativas: L-V → 24h, Sáb → 8h, Dom → 8h si registró producción.
-    Base = solo días con registros (no penaliza máquinas inactivas parte del mes).
-    Paradas NO se descuentan (ya afectan Disponibilidad en el OEE).
-    Máquinas con calcula_capacidad=False se excluyen.
+    Un valor > 100 % significa que la máquina produjo por encima de su estándar en
+    el tiempo que figuraba en marcha: o la capacidad configurada es baja o los
+    tickets duran más que la parada real. No se recorta para no esconderlo.
+
+    Devuelve (valor_global_pct, por_maquina, produccion_real, produccion_teorica_marcha).
     """
-    actividad = _actividad_por_maquina(db, inicio, fin, maquina_id, maquina_ids)
-    maquinas = _maquinas_universo(db, inicio, fin, maquina_id, maquina_ids)
-
-    q = db.query(
-        RegistroProduccion.maquina,
-        func.sum(
-            func.coalesce(RegistroProduccion.produccion, 0)
-            + func.coalesce(RegistroProduccion.clase_b, 0)
-            + func.coalesce(RegistroProduccion.desecho, 0)
-        ),
-    ).filter(RegistroProduccion.fecha >= inicio, RegistroProduccion.fecha <= fin)
-    q = _filtrar_maquina(q, RegistroProduccion.maquina, maquina_id, maquina_ids)
-    prod_por_maquina = dict(q.group_by(RegistroProduccion.maquina).all())
-
-    por_maquina: list[MaquinaEficienciaOut] = []
-    produccion_real_total = 0
-    produccion_teorica_total = 0.0
-
-    for m in maquinas:
-        if not bool(getattr(m, "calcula_capacidad", True)):
-            continue
-        cap = m.capacidad_hora or 0
-        if cap <= 0:
-            continue
-        info = actividad.get(m.Id)
-        if not info:
-            continue
-        dias_m, horas_operativas, _ = info
-        if horas_operativas <= 0:
-            continue
-        prod_teorica = cap * horas_operativas
-        prod_real = int(prod_por_maquina.get(m.Id, 0) or 0)
-        ef_pct = round(prod_real / prod_teorica * 100, 1) if prod_teorica > 0 else 0.0
-        por_maquina.append(MaquinaEficienciaOut(
-            maquina_id=m.Id,
-            maquina_nombre=m.nombre,
-            dias_trabajados=dias_m,
-            horas_operativas=round(horas_operativas, 1),
-            capacidad_hora=cap,
-            produccion_real=prod_real,
-            produccion_teorica=round(prod_teorica, 1),
-            eficiencia_pct=ef_pct,
-        ))
-        produccion_real_total += prod_real
-        produccion_teorica_total += prod_teorica
-
-    por_maquina.sort(key=lambda x: x.eficiencia_pct)
-    valor_global = (
-        round(produccion_real_total / produccion_teorica_total * 100, 1)
-        if produccion_teorica_total > 0 else 0.0
+    base = _base(db, inicio, fin, maquina_id, maquina_ids)
+    total, por_maq = _agregados(base)
+    return (
+        total.eficiencia,
+        filas_rendimiento(base, por_maq),
+        total.produccion_real,
+        total.produccion_teorica_marcha,
     )
-    return valor_global, por_maquina, produccion_real_total, produccion_teorica_total
 
 
 # ── Calidad ─────────────────────────────────────────────────
+
+def filas_calidad(base: BaseOEE, por_maq: dict[int, KpiSet]) -> list[MaquinaCalidadOut]:
+    out = [
+        MaquinaCalidadOut(
+            maquina_id=mid,
+            maquina_nombre=_nombre(base, mid),
+            produccion_buena=k.buena,
+            clase_b=k.clase_b,
+            desecho=k.desecho_und,
+            produccion_total=k.produccion_total,
+            calidad_pct=k.calidad,
+        )
+        for mid, k in por_maq.items() if tiene_base(k, "calidad")
+    ]
+    out.sort(key=lambda x: x.calidad_pct)
+    return out
+
 
 def compute_calidad(
     db: Session,
@@ -393,83 +191,51 @@ def compute_calidad(
     maquina_ids=None,
 ) -> Tuple[float, List[MaquinaCalidadOut], int, int]:
     """
-    Calidad = SUM(produccion) / SUM(produccion + clase_b + desecho).
+    Calidad = SUM(produccion) ÷ SUM(produccion + clase_b + desecho).
 
-    TODO SE TRATA COMO UNIDADES. Hasta 2026-08 el desecho se asumía en Kg y se
-    convertía a unidades multiplicando por 125 (1 und ≈ 8 gr), lo que hundía el
-    indicador muy por debajo de la realidad porque en la práctica las operarias
-    no reportan en una sola unidad de medida. Mientras no se estandarice el
-    reporte en planta, `desecho` se suma crudo igual que `produccion` y
-    `clase_b`.
+    Todo se trata como unidades: el desecho se suma tal como se reporta (decisión
+    2026-08: en planta no se reporta en una sola unidad de medida). Mismo universo
+    que el OEE: sólo máquinas con capacidad configurada.
 
-    Efecto lateral bueno: Eficiencia ya sumaba el desecho crudo, así que ahora
-    los dos indicadores comparten por fin la misma convención.
+    Devuelve (valor_global_pct, por_maquina, buena_total, produccion_total).
     """
-    q = db.query(
-        RegistroProduccion.maquina,
-        func.sum(func.coalesce(RegistroProduccion.produccion, 0)),
-        func.sum(func.coalesce(RegistroProduccion.clase_b, 0)),
-        func.sum(func.coalesce(RegistroProduccion.desecho, 0)),
-    ).filter(RegistroProduccion.fecha >= inicio, RegistroProduccion.fecha <= fin)
-    q = _filtrar_maquina(q, RegistroProduccion.maquina, maquina_id, maquina_ids)
-    rows = q.group_by(RegistroProduccion.maquina).all()
+    base = _base(db, inicio, fin, maquina_id, maquina_ids)
+    total, por_maq = _agregados(base)
+    return total.calidad, filas_calidad(base, por_maq), total.buena, total.produccion_total
 
-    ids = [r[0] for r in rows if r[0] is not None]
-    nombres = _nombres_maquinas(db, ids)
 
-    # Exclude "No Disponible" machines
-    disponibles: set[int] = set(ids)
-    if ids:
-        from models.maintenance import EstadoMaquina
-        disponibles = {
-            row[0] for row in (
-                db.query(Maquina.Id)
-                .join(EstadoMaquina, EstadoMaquina.Id == Maquina.estado)
-                .filter(
-                    Maquina.Id.in_(ids),
-                    func.lower(cast(EstadoMaquina.estado_descripcion, String(200))) != 'no disponible',
-                )
-                .all()
-            )
-        }
+# ── OEE ─────────────────────────────────────────────────────
 
-    por_maquina: list[MaquinaCalidadOut] = []
-    buena_total = 0
-    produccion_total = 0
-    for mid, buena, clase_b, desecho in rows:
-        if mid is None:
-            continue
-        if mid not in disponibles:
-            continue
-        buena = int(buena or 0)
-        clase_b = int(clase_b or 0)
-        # Sin conversión: el desecho se cuenta en unidades, igual que el resto.
-        desecho_und = int(desecho or 0)
-        total = buena + clase_b + desecho_und
-        if total <= 0:
-            continue
-        calidad_pct = round(buena / total * 100, 1)
-        por_maquina.append(MaquinaCalidadOut(
+def compute_oee_completo(
+    db: Session,
+    inicio: datetime,
+    fin: datetime,
+    maquina_id: Optional[int] = None,
+    maquina_ids=None,
+) -> tuple[KpiSet, dict[int, KpiSet], BaseOEE]:
+    """KpiSet de planta, KpiSet por máquina y la base, en una sola carga."""
+    base = _base(db, inicio, fin, maquina_id, maquina_ids)
+    total, por_maq = _agregados(base)
+    return total, por_maq, base
+
+
+def lista_oee(base: BaseOEE, por_maq: dict[int, KpiSet]) -> list[MaquinaOEEOut]:
+    out = [
+        MaquinaOEEOut(
             maquina_id=mid,
-            maquina_nombre=nombres.get(mid),
-            produccion_buena=buena,
-            clase_b=clase_b,
-            desecho=desecho_und,
-            produccion_total=total,
-            calidad_pct=calidad_pct,
-        ))
-        buena_total += buena
-        produccion_total += total
+            maquina_nombre=_nombre(base, mid),
+            disponibilidad_pct=k.disponibilidad,
+            rendimiento_pct=k.eficiencia if tiene_base(k, "eficiencia") else None,
+            calidad_pct=k.calidad if tiene_base(k, "calidad") else None,
+            oee_pct=k.oee,
+            utilizacion_pct=k.utilizacion if tiene_base(k, "utilizacion") else None,
+            teep_pct=k.teep if tiene_base(k, "teep") else None,
+        )
+        for mid, k in por_maq.items() if tiene_base(k, "oee")
+    ]
+    out.sort(key=lambda x: x.oee_pct)
+    return out
 
-    por_maquina.sort(key=lambda x: x.calidad_pct)
-    valor_global = (
-        round(buena_total / produccion_total * 100, 1)
-        if produccion_total > 0 else 0.0
-    )
-    return valor_global, por_maquina, buena_total, produccion_total
-
-
-# ── OEE (Disponibilidad × Rendimiento × Calidad) ────────────
 
 def compute_oee(
     db: Session,
@@ -479,45 +245,16 @@ def compute_oee(
     maquina_ids=None,
 ) -> Tuple[float, List[MaquinaOEEOut], float, float, float]:
     """
-    OEE = Disponibilidad × Rendimiento (Eficiencia) × Calidad.
+    OEE = Disponibilidad × Rendimiento × Calidad = buenas ÷ teórica planificada.
 
-    - Global del período = producto de los tres globales de planta. Es idéntico al
-      que expone /api/production/equipment-oee (Dashboard), para no tener dos números
-      de OEE distintos en el sistema.
-    - Por máquina = producto de los tres pilares, SOLO para máquinas presentes en los
-      tres (intersección). Una máquina sin base en cualquiera de los pilares
-      (sin producción, sin capacidad, "No Disponible") se omite del OEE por máquina.
+    Global y por máquina salen de la misma fórmula, en una sola carga de datos. Es
+    el mismo número que exponen /api/production/equipment-oee, /api/analitica y
+    Koski IA.
 
     Devuelve (oee_global_pct, por_maquina, disp_global, rend_global, cal_global).
     """
-    d_glob, d_list, _, _ = compute_disponibilidad(db, inicio, fin, maquina_id, maquina_ids)
-    r_glob, r_list, _, _ = compute_eficiencia(db, inicio, fin, maquina_id, maquina_ids)
-    q_glob, q_list, _, _ = compute_calidad(db, inicio, fin, maquina_id, maquina_ids)
-
-    valor_global = round((d_glob / 100.0) * (r_glob / 100.0) * (q_glob / 100.0) * 100, 1)
-
-    d_map = {m.maquina_id: m for m in d_list}
-    r_map = {m.maquina_id: m for m in r_list}
-    q_map = {m.maquina_id: m for m in q_list}
-    comunes = set(d_map) & set(r_map) & set(q_map)
-
-    por_maquina: list[MaquinaOEEOut] = []
-    for mid in comunes:
-        d = d_map[mid].disponibilidad_pct
-        r = r_map[mid].eficiencia_pct
-        q = q_map[mid].calidad_pct
-        oee_pct = round((d / 100.0) * (r / 100.0) * (q / 100.0) * 100, 1)
-        por_maquina.append(MaquinaOEEOut(
-            maquina_id=mid,
-            maquina_nombre=d_map[mid].maquina_nombre,
-            disponibilidad_pct=d,
-            rendimiento_pct=r,
-            calidad_pct=q,
-            oee_pct=oee_pct,
-        ))
-
-    por_maquina.sort(key=lambda x: x.oee_pct)
-    return valor_global, por_maquina, d_glob, r_glob, q_glob
+    total, por_maq, base = compute_oee_completo(db, inicio, fin, maquina_id, maquina_ids)
+    return total.oee, lista_oee(base, por_maq), total.disponibilidad, total.eficiencia, total.calidad
 
 
 # ── Tasa de Servicio ────────────────────────────────────────

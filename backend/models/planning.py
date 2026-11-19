@@ -201,3 +201,47 @@ class OpCierre(Base):
     cantidad         = Column(Integer)
     cant_consumida   = Column(Integer)
     registrado_at    = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class TurnoProgramado(Base):
+    """
+    Turno que Planeación programó para una máquina. Base del tiempo planificado
+    del OEE (services/oee_base.py).
+
+    Una fila = un turno programado; la ausencia de fila = turno no programado.
+    `fecha` es el día productivo (06:00 → 06:00 del día siguiente): el turno 3 del
+    viernes empieza el viernes a las 22:00 y termina el sábado a las 06:00.
+    Una semana con al menos una fila se considera «programada»; en las semanas sin
+    ninguna fila el OEE deduce los turnos de la producción y los tickets.
+    """
+    __tablename__ = "turnos_programados"
+    __table_args__ = (
+        UniqueConstraint("maquina_id", "fecha", "turno", name="uq_turnos_programados_maquina_fecha_turno"),
+        {"schema": "planeacion"},
+    )
+
+    id          = Column(Integer, primary_key=True, index=True)
+    maquina_id  = Column(Integer, ForeignKey("dbo.maquinas.Id"), nullable=False, index=True)
+    fecha       = Column(Date, nullable=False, index=True)     # día productivo
+    turno       = Column(Integer, nullable=False)              # 1: 06-14 · 2: 14-22 · 3: 22-06
+    created_by  = Column(Integer, ForeignKey("planeacion.usuarios.id"))
+    created_at  = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class CapacidadNominal(Base):
+    """
+    Capacidad nominal de una máquina (und/h a velocidad de diseño, SIN paradas).
+    Es la base del Rendimiento y del OEE (services/oee_base.py).
+
+    `dbo.maquinas.capacidad_hora` es otra cosa: un estándar que ya descuenta
+    paradas, útil para planear (Gantt, duración de OPs). Si una máquina no tiene
+    fila aquí, el OEE usa ese estándar como respaldo.
+    """
+    __tablename__ = "capacidad_nominal"
+    __table_args__ = {"schema": "planeacion"}
+
+    maquina_id             = Column(Integer, ForeignKey("dbo.maquinas.Id"), primary_key=True)
+    capacidad_nominal_hora = Column(Integer, nullable=False)
+    updated_by             = Column(Integer, ForeignKey("planeacion.usuarios.id"))
+    updated_at             = Column(DateTime, default=lambda: datetime.now(timezone.utc),
+                                    onupdate=lambda: datetime.now(timezone.utc))

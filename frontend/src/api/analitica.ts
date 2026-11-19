@@ -68,9 +68,18 @@ export interface Volumenes {
   desecho_und: number
   produccion_total: number
   produccion_real: number
-  produccion_teorica: number
-  horas_operativas: number
-  horas_parada: number
+  produccion_teorica: number          // capacidad × horas planificadas
+  horas_operativas: number            // horas planificadas (turnos)
+  horas_parada: number                // tickets + sin reporte
+  horas_marcha?: number
+  horas_sin_reporte?: number
+  horas_mant_planificado?: number
+  horas_plantilla?: number
+  utilizacion_pct?: number
+  teep_pct?: number
+  produccion_buena_planta?: number    // toda la planta (incluye máquinas sin capacidad)
+  produccion_total_planta?: number
+  n_maquinas_planta?: number
   n_maquinas: number
   n_registros: number
   dias_con_registro: number
@@ -300,4 +309,105 @@ export const fetchHeatmap = (
 ): Promise<HeatmapData> =>
   api
     .get('/api/analitica/heatmap', { params: { ...baseParams(f), kpi, granularidad } })
+    .then(r => r.data)
+
+// ── Producción ──────────────────────────────────────────────
+
+export interface PuntoProduccion {
+  clave: string            // YYYY-MM-DD (día productivo) o YYYY-MM
+  label: string
+  buenas: number
+  t1: number
+  t2: number
+  t3: number
+  clase_b: number
+  desecho: number
+  acumulado: number
+  acumulado_anterior: number | null
+  futuro: boolean
+}
+
+export interface TotalesProduccion {
+  buenas: number
+  clase_b: number
+  desecho: number
+  total: number
+  calidad_pct: number | null
+  rendimiento_pct: number | null
+  dias_con_produccion: number
+  promedio_dia: number | null
+  mejor_dia: string | null
+  mejor_dia_buenas: number | null
+  n_maquinas: number
+  n_operarios: number
+  n_lideres: number
+  n_registros: number
+}
+
+export interface ProcesoProduccion {
+  centro_id: number | null
+  nombre: string
+  buenas: number
+  total: number
+  participacion_pct: number
+  maquinas: number
+  turnos: number
+  calidad_pct: number | null
+  rendimiento_pct: number | null
+}
+
+export interface MaquinaProduccion {
+  maquina_id: number
+  nombre: string
+  buenas: number
+  clase_b: number
+  desecho: number
+  total: number
+  participacion_pct: number
+  dias: number
+  turnos: number
+  buenas_por_turno: number | null
+  calidad_pct: number | null
+  rendimiento_pct: number | null
+  capacidad_hora: number | null
+}
+
+export interface PersonaProduccion {
+  persona_id: number
+  nombre: string
+  turnos: number
+  maquinas: number
+  maquinas_por_turno: number
+  operarios: number | null     // sólo líderes
+  buenas: number
+  clase_b: number
+  desecho: number
+  total: number
+  buenas_por_turno: number
+  calidad_pct: number | null
+  rendimiento_pct: number | null
+  horas_marcha: number
+}
+
+export interface ProduccionData {
+  periodo: Periodo
+  granularidad: 'dia' | 'mes'
+  corte: string
+  totales: TotalesProduccion
+  comparativo: { label: string; buenas: number; variacion_pct: number | null } | null
+  proyeccion: { buenas: number; horas_plantilla_transcurridas: number; horas_plantilla_periodo: number } | null
+  serie: PuntoProduccion[]
+  por_turno: { turno: number; label: string; buenas: number; total: number; calidad_pct: number | null; rendimiento_pct: number | null; turnos: number }[]
+  por_proceso: ProcesoProduccion[]
+  por_maquina: MaquinaProduccion[]
+  operarios: PersonaProduccion[]
+  lideres: PersonaProduccion[]
+}
+
+/** `centros`: ids de los procesos (centros de costos) a incluir; undefined = todos. */
+export const fetchProduccion = (f: FiltroAnalitica, centros?: number[]): Promise<ProduccionData> =>
+  api
+    .get('/api/analitica/produccion', {
+      params: { ...baseParams(f), ...(centros?.length ? { centros: centros.join(',') } : {}) },
+    })
     .then(r => r.data)

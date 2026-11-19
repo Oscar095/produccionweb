@@ -22,6 +22,7 @@ type Maquina = {
   rutas_siesa_id: number | null
   rutas_siesa_nombre: string | null
   calcula_capacidad: boolean
+  capacidad_nominal_hora: number | null   // base del OEE; null = usa capacidad_hora
 }
 type CentroCostos = { id: number; centro: string }
 type EstadoMaquina = { id: number; estado_descripcion: string }
@@ -60,9 +61,9 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
 }
 
 // ─── Form de máquina ─────────────────────────────────────────────────────────
-type MaquinaForm = { nombre: string; capacidad_hora: string; centro_costos_id: string; estado_id: string; rutas_siesa_id: string; calcula_capacidad: boolean }
+type MaquinaForm = { nombre: string; capacidad_hora: string; capacidad_nominal_hora: string; centro_costos_id: string; estado_id: string; rutas_siesa_id: string; calcula_capacidad: boolean }
 
-const EMPTY_MAQUINA_FORM: MaquinaForm = { nombre: '', capacidad_hora: '', centro_costos_id: '', estado_id: '', rutas_siesa_id: '', calcula_capacidad: true }
+const EMPTY_MAQUINA_FORM: MaquinaForm = { nombre: '', capacidad_hora: '', capacidad_nominal_hora: '', centro_costos_id: '', estado_id: '', rutas_siesa_id: '', calcula_capacidad: true }
 
 function MaquinaFormFields({
   form, onChange, centros, estados, rutas,
@@ -81,8 +82,15 @@ function MaquinaFormFields({
       <Field label="Nombre *">
         <input className={INPUT} value={form.nombre} onChange={set('nombre')} placeholder="Ej. Troqueladora #1" />
       </Field>
-      <Field label="Capacidad (unidades/hora) *">
+      <Field label="Capacidad estándar (unidades/hora) *">
         <input type="number" min={1} className={INPUT} value={form.capacidad_hora} onChange={set('capacidad_hora')} />
+        <p className="text-xs text-slate-400 mt-1">Ya descuenta paradas. La usan Planeación y el Gantt para calcular duraciones.</p>
+      </Field>
+      <Field label="Capacidad nominal OEE (unidades/hora)">
+        <input type="number" min={1} className={INPUT} value={form.capacidad_nominal_hora} onChange={set('capacidad_nominal_hora')} placeholder="Ej. 7200" />
+        <p className="text-xs text-slate-400 mt-1">
+          Velocidad de la máquina sin paradas: base del Rendimiento y del OEE. Vacía = el OEE usa la estándar.
+        </p>
       </Field>
       <Field label="Centro de costos *">
         <select className={SELECT} value={form.centro_costos_id} onChange={set('centro_costos_id')}>
@@ -148,6 +156,7 @@ function TabMaquinas() {
     setForm({
       nombre: m.nombre,
       capacidad_hora: String(m.capacidad_hora),
+      capacidad_nominal_hora: m.capacidad_nominal_hora ? String(m.capacidad_nominal_hora) : '',
       centro_costos_id: String(m.centro_costos_id),
       estado_id: String(m.estado_id),
       rutas_siesa_id: m.rutas_siesa_id ? String(m.rutas_siesa_id) : '',
@@ -166,6 +175,7 @@ function TabMaquinas() {
       estado_id: Number(form.estado_id),
       rutas_siesa_id: form.rutas_siesa_id ? Number(form.rutas_siesa_id) : null,
       calcula_capacidad: form.calcula_capacidad,
+      capacidad_nominal_hora: form.capacidad_nominal_hora ? Number(form.capacidad_nominal_hora) : null,
     })
   }
 
@@ -180,6 +190,8 @@ function TabMaquinas() {
         estado_id: form.estado_id ? Number(form.estado_id) : undefined,
         rutas_siesa_id: form.rutas_siesa_id ? Number(form.rutas_siesa_id) : null,
         calcula_capacidad: form.calcula_capacidad,
+        // 0 borra la nominal: el OEE vuelve a usar la capacidad estándar
+        capacidad_nominal_hora: form.capacidad_nominal_hora ? Number(form.capacidad_nominal_hora) : 0,
       },
     })
   }
@@ -256,7 +268,12 @@ function TabMaquinas() {
                       </div>
                     </td>
                     <td className="px-4 py-3 text-slate-600">
-                      {m.capacidad_hora.toLocaleString()} u/h
+                      <div>{m.capacidad_hora.toLocaleString()} u/h <span className="text-xs text-slate-400">estándar</span></div>
+                      {m.capacidad_nominal_hora ? (
+                        <div className="text-xs text-blue-700 font-medium">{m.capacidad_nominal_hora.toLocaleString()} u/h nominal OEE</div>
+                      ) : m.calcula_capacidad ? (
+                        <div className="text-xs text-amber-600">sin nominal: el OEE usa la estándar</div>
+                      ) : null}
                     </td>
                     <td className="px-4 py-3 text-slate-500 text-xs">
                       {m.centro_costos ?? <span className="text-slate-400 italic">—</span>}

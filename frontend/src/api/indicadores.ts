@@ -22,10 +22,17 @@ export interface MaquinaValor {
   valor: number
   // campos detallados opcionales por KPI
   dias_trabajados?: number | null
-  horas_disponibles?: number | null
+  horas_disponibles?: number | null      // horas planificadas
   horas_parada?: number | null
-  horas_operativas?: number | null
+  horas_sin_reporte?: number | null
+  horas_parada_mant?: number | null      // tickets de mantenimiento correctivo
+  horas_parada_cambio?: number | null    // tickets de cambio de referencia
+  horas_parada_otra?: number | null
+  disponibilidad_mant_pct?: number | null
+  horas_operativas?: number | null       // horas planificadas
+  horas_marcha?: number | null           // base del Rendimiento
   capacidad_hora?: number | null
+  capacidad_nominal?: boolean | null    // false = el OEE usa la capacidad estándar
   produccion_real?: number | null
   produccion_teorica?: number | null
   produccion_buena?: number | null
@@ -38,6 +45,7 @@ export interface MaquinaValor {
   disponibilidad_pct?: number | null
   rendimiento_pct?: number | null
   calidad_pct?: number | null
+  utilizacion_pct?: number | null
 }
 
 export interface IndicadorData {
@@ -47,6 +55,33 @@ export interface IndicadorData {
   valor_periodo: number
   por_semana: SemanaValor[]
   por_maquina: MaquinaValor[]
+  // OEE: tiempo planificado vs. plantilla estándar
+  utilizacion?: number | null
+  teep?: number | null
+  // OEE / Disponibilidad: semanas con programación de turnos
+  semanas_programadas?: number | null
+  semanas_periodo?: number | null
+  // Sólo Disponibilidad: puntos perdidos por causa
+  desglose?: DesgloseDisponibilidad | null
+}
+
+export type CausaDisponibilidadKey = 'mantenimiento' | 'cambio_referencia' | 'sin_reporte' | 'otra'
+
+export interface CausaDisponibilidad {
+  causa: CausaDisponibilidadKey
+  label: string
+  horas: number
+  puntos: number     // puntos de Disponibilidad perdidos por esta causa
+}
+
+export interface DesgloseDisponibilidad {
+  horas_planificadas: number
+  horas_parada: number
+  causas: CausaDisponibilidad[]
+  // (demanda − parada de mantenimiento) ÷ demanda; demanda = planificadas − sin reporte
+  disponibilidad_mant: number | null
+  horas_demanda: number
+  meta_mant: number | null
 }
 
 export const fetchIndicador = (

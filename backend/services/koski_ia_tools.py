@@ -21,7 +21,6 @@ from models.planning import Asignacion, ParadaProgramada
 from services.gantt_service import get_gantt_data
 from services.planning_engine import get_capacidad_semana, get_feasibility
 from services.report_service import build_production_report
-from services.working_hours import operative_hours_between
 
 
 # ─────────────────────────────────────────────────────────────
@@ -315,32 +314,13 @@ def tool_get_reporte_produccion(
 # Tool implementations — analíticas (nuevas, para el skill gerente-procesos)
 # ─────────────────────────────────────────────────────────────
 
-def _paradas_horas_en_rango(
-    db: Session, maquina_id: Optional[int], desde: datetime, hasta: datetime,
-) -> List[Dict[str, Any]]:
-    """Devuelve paradas (id, motivo, tipo, horas) que solapan el rango."""
-    q = db.query(ParadaProgramada).filter(
-        ParadaProgramada.fin > desde,
-        ParadaProgramada.inicio < hasta,
-    )
-    if maquina_id is not None:
-        q = q.filter(ParadaProgramada.maquina_id == maquina_id)
-    out = []
-    for p in q.all():
-        ini = max(p.inicio, desde)
-        fin = min(p.fin, hasta)
-        # solo contar horas hábiles solapadas
-        horas = operative_hours_between(ini, fin)
-        if horas <= 0:
-            continue
-        out.append({
-            "id": p.id,
-            "maquina_id": p.maquina_id,
-            "motivo": p.motivo or "(sin motivo)",
-            "tipo": p.tipo or "otro",
-            "horas": round(horas, 2),
-        })
-    return out
+def _base_rango(db: Session, desde: datetime, hasta: datetime, maquina_id: Optional[int] = None):
+    """
+    Hechos del OEE para [desde, hasta) — `hasta` exclusivo, como el resto de tools.
+    Misma base que el portal: turnos, día productivo 06:00 → 06:00 (services/oee_base.py).
+    """
+    from services.oee_base import cargar_base
+    return cargar_base(db, desde, hasta - timedelta(seconds=1), maquina_id=maquina_id)
 
 
 def tool_get_oee_breakdown(
@@ -351,12 +331,14 @@ def tool_get_oee_breakdown(
     **_: Any,
 ) -> Dict[str, Any]:
     """
-    OEE = D × R × Q por máquina en rango.
-    - D = (Tiempo planificado - Paradas planeadas) / Tiempo planificado
-    - R = Producción total / (Capacidad_hora × Tiempo operativo)
-    - Q = Buenas / (Buenas + Clase B + Desecho)
-    Asume: planta Lun-Vie 24h; clase_b y desecho cuentan en 'producidas' pero no en 'buenas'.
+    OEE = D × R × Q por máquina en rango, con el mismo cálculo que el portal.
+    - D = (planificado − paradas) / planificado
+    - R = producción total / (capacidad × tiempo de marcha)
+    - Q = buenas / producción total
+    - OEE = buenas / (capacidad × planificado); TEEP = OEE × Utilización
     """
+    from services.oee_base import kpis_rango, lunes_de
+
     desde = _parse_dt(fecha_inicio)
     hasta = _parse_dt(fecha_fin)
     if not desde or not hasta or hasta <= desde:
@@ -366,65 +348,60 @@ def tool_get_oee_breakdown(
     if not maq:
         return {"error": f"Máquina {maquina_id} no existe."}
 
-    tiempo_planificado = operative_hours_between(desde, hasta)
-    if tiempo_planificado <= 0:
-        return {
-            "error": "El rango no incluye horas hábiles (Lun-Vie). Amplía el rango.",
-            "maquina": maq.nombre,
-        }
-
-    paradas = _paradas_horas_en_rango(db, maquina_id, desde, hasta)
-    horas_paradas = sum(p["horas"] for p in paradas)
-    tiempo_operativo = max(tiempo_planificado - horas_paradas, 0.0)
-
-    registros = (
-        db.query(RegistroProduccion)
-        .filter(
-            RegistroProduccion.maquina == maquina_id,
-            RegistroProduccion.fecha >= desde,
-            RegistroProduccion.fecha < hasta,
-        )
-        .all()
-    )
-    buenas = sum(int(r.produccion or 0) for r in registros)
-    clase_b = sum(int(r.clase_b or 0) for r in registros)
-    desecho = sum(int(r.desecho or 0) for r in registros)
-    producidas = buenas + clase_b + desecho
-
-    disponibilidad = _safe_div(tiempo_operativo, tiempo_planificado)
-    capacidad_ideal = (maq.capacidad_hora or 0) * tiempo_operativo
-    rendimiento = _safe_div(producidas, capacidad_ideal)
-    calidad = _safe_div(buenas, producidas)
-
-    if None in (disponibilidad, rendimiento, calidad):
-        oee = None
-    else:
-        oee = disponibilidad * rendimiento * calidad
+    base = _base_rango(db, desde, hasta, maquina_id)
+    k = kpis_rango(base, base.inicio, base.fin)
+    info = base.maquinas.get(maquina_id)
 
     notas: List[str] = []
-    if not registros:
-        notas.append("Sin registros de producción en el rango — Rendimiento y Calidad no se pueden calcular.")
-    if maq.capacidad_hora in (None, 0):
-        notas.append("La máquina no tiene capacidad_hora configurada — Rendimiento no se puede calcular.")
-    if horas_paradas > tiempo_planificado:
-        notas.append("Las horas de paradas exceden el tiempo planificado; revisar solapamientos.")
+    if info is None:
+        notas.append("Sin producción, tickets ni turnos programados en el rango (o la máquina está 'no disponible').")
+    elif not info.cuenta_capacidad:
+        notas.append("La máquina no tiene capacidad configurada: no entra al OEE (sólo hay volúmenes).")
+    rend = _safe_div(k.produccion_real, k.produccion_teorica_marcha)
+    if rend is not None and rend > 1:
+        notas.append(
+            "Rendimiento > 100 %: la capacidad configurada es baja o los tickets duran más que la parada real."
+        )
+    semanas = {lunes_de(h.dia) for h in base.hechos if h.horas_plantilla > 0}
+    programadas = len(semanas & base.semanas_programadas)
+    if semanas and programadas < len(semanas):
+        notas.append(
+            f"{len(semanas) - programadas} de {len(semanas)} semana(s) sin programación de turnos: "
+            "el tiempo planificado se dedujo de la producción y los tickets."
+        )
 
+    def _r(v: Optional[float]) -> Optional[float]:
+        return round(v, 4) if v is not None else None
+
+    n_paradas = sum(1 for p in base.paradas if p.maquina_id == maquina_id and p.horas > 0)
     return {
-        "maquina": {"id": maq.Id, "nombre": maq.nombre, "capacidad_hora": maq.capacidad_hora},
+        "maquina": {
+            "id": maq.Id, "nombre": maq.nombre,
+            "capacidad_estandar_hora": maq.capacidad_hora,
+            "capacidad_oee_hora": info.capacidad_hora if info else None,
+            "capacidad_nominal_configurada": bool(info and info.capacidad_nominal),
+        },
         "periodo": {"desde": desde.isoformat(), "hasta": hasta.isoformat()},
-        "tiempo_planificado_h": round(tiempo_planificado, 2),
-        "tiempo_paradas_h": round(horas_paradas, 2),
-        "tiempo_operativo_h": round(tiempo_operativo, 2),
-        "unidades_buenas": buenas,
-        "unidades_clase_b": clase_b,
-        "unidades_desecho": desecho,
-        "unidades_producidas": producidas,
-        "disponibilidad": round(disponibilidad, 4) if disponibilidad is not None else None,
-        "rendimiento": round(rendimiento, 4) if rendimiento is not None else None,
-        "calidad": round(calidad, 4) if calidad is not None else None,
-        "oee": round(oee, 4) if oee is not None else None,
-        "n_registros": len(registros),
-        "n_paradas": len(paradas),
+        "tiempo_plantilla_h": round(k.horas_plantilla, 2),
+        "tiempo_planificado_h": round(k.horas_planificadas, 2),
+        "tiempo_paradas_h": round(k.horas_parada, 2),
+        "tiempo_sin_reporte_h": round(k.horas_sin_reporte, 2),
+        "tiempo_mant_planificado_h": round(k.horas_mant_planificado, 2),
+        "tiempo_marcha_h": round(k.horas_marcha, 2),
+        "unidades_buenas": k.buena,
+        "unidades_clase_b": k.clase_b,
+        "unidades_desecho": k.desecho_raw,
+        "unidades_producidas": k.produccion_total,
+        "disponibilidad": _r(_safe_div(k.produccion_teorica_marcha, k.produccion_teorica)),
+        "rendimiento": _r(rend),
+        "calidad": _r(_safe_div(k.buena, k.produccion_total)),
+        "oee": _r(_safe_div(k.buena, k.produccion_teorica)),
+        "utilizacion": _r(_safe_div(k.produccion_teorica, k.teorica_plantilla)),
+        "teep": _r(_safe_div(k.buena, k.teorica_plantilla)),
+        "n_registros": k.n_registros,
+        "n_paradas": n_paradas,
+        "semanas_programadas": programadas,
+        "semanas_periodo": len(semanas),
         "notas": notas,
     }
 
@@ -437,28 +414,43 @@ def tool_get_paradas_pareto(
     top: int = 10,
     **_: Any,
 ) -> Dict[str, Any]:
-    """Pareto de paradas por motivo (horas hábiles consumidas, %, % acumulado)."""
+    """
+    Pareto de las horas de parada que descuenta la Disponibilidad: tickets de
+    mantenimiento dentro de los turnos planificados + turnos programados sin reporte.
+    """
+    from services.oee_base import ETIQUETA_SIN_REPORTE
+
     desde = _parse_dt(fecha_inicio)
     hasta = _parse_dt(fecha_fin)
     if not desde or not hasta or hasta <= desde:
         return {"error": "Rango de fechas inválido."}
 
-    paradas = _paradas_horas_en_rango(db, maquina_id, desde, hasta)
-    if not paradas:
+    base = _base_rango(db, desde, hasta, maquina_id)
+
+    def _cuenta(mid: int) -> bool:
+        info = base.maquinas.get(mid)
+        return info is not None and info.cuenta_capacidad
+
+    agrupado: Dict[str, Dict[str, Any]] = {}
+    for p in base.paradas:
+        if p.horas <= 0 or not _cuenta(p.maquina_id):
+            continue
+        key = base.motivos.get(p.motivo_id or -1) or "(sin motivo)"
+        slot = agrupado.setdefault(key, {"motivo": key, "horas": 0.0, "n_eventos": 0})
+        slot["horas"] += p.horas
+        slot["n_eventos"] += 1
+    sin_rep = sum(h for (mid, _d), h in base.sin_reporte.items() if _cuenta(mid))
+    if sin_rep > 0:
+        agrupado[ETIQUETA_SIN_REPORTE] = {"motivo": ETIQUETA_SIN_REPORTE, "horas": sin_rep, "n_eventos": 0}
+
+    if not agrupado:
         return {
             "rango": {"desde": desde.isoformat(), "hasta": hasta.isoformat()},
             "maquina_id": maquina_id,
             "total_horas": 0,
             "motivos": [],
-            "notas": ["Sin paradas registradas en el rango."],
+            "notas": ["Sin paradas dentro de los turnos planificados del rango."],
         }
-
-    agrupado: Dict[str, Dict[str, Any]] = {}
-    for p in paradas:
-        key = p["motivo"]
-        slot = agrupado.setdefault(key, {"motivo": key, "horas": 0.0, "n_eventos": 0})
-        slot["horas"] += p["horas"]
-        slot["n_eventos"] += 1
 
     total = sum(s["horas"] for s in agrupado.values())
     motivos = sorted(agrupado.values(), key=lambda s: s["horas"], reverse=True)[:top]
@@ -482,28 +474,6 @@ _KPI_SOPORTADOS = {"throughput", "rendimiento", "calidad", "produccion"}
 _GRANULARIDAD_SOPORTADA = {"dia", "semana"}
 
 
-def _periodo_clave(dt: datetime, granularidad: str) -> str:
-    if granularidad == "semana":
-        lunes = dt.date() - timedelta(days=dt.weekday())
-        return lunes.isoformat()
-    return dt.date().isoformat()
-
-
-def _calcular_kpi_punto(
-    kpi: str, buenas: int, clase_b: int, desecho: int, capacidad_hora: int, horas_operativas: float,
-) -> Optional[float]:
-    producidas = buenas + clase_b + desecho
-    if kpi == "produccion":
-        return float(producidas)
-    if kpi == "throughput":
-        return _safe_div(producidas, horas_operativas)
-    if kpi == "calidad":
-        return _safe_div(buenas, producidas)
-    if kpi == "rendimiento":
-        return _safe_div(producidas, capacidad_hora * horas_operativas) if capacidad_hora else None
-    return None
-
-
 def tool_get_kpi_series(
     db: Session,
     kpi: str,
@@ -514,9 +484,12 @@ def tool_get_kpi_series(
     **_: Any,
 ) -> Dict[str, Any]:
     """
-    Serie temporal de un KPI por día o semana. Útil para SPC, tendencias y gráficas.
-    KPIs soportados: throughput (u/h), rendimiento (0-1), calidad (0-1), produccion (unidades).
+    Serie temporal de un KPI por día productivo o semana. Útil para SPC y tendencias.
+    KPIs: throughput (u/h de marcha), rendimiento (0-1, sobre tiempo de marcha),
+    calidad (0-1), produccion (unidades de toda la planta).
     """
+    from services.oee_base import celdas, kpis_por_bucket, lunes_de
+
     kpi = (kpi or "").lower().strip()
     granularidad = (granularidad or "dia").lower().strip()
     if kpi not in _KPI_SOPORTADOS:
@@ -529,60 +502,28 @@ def tool_get_kpi_series(
     if not desde or not hasta or hasta <= desde:
         return {"error": "Rango de fechas inválido."}
 
-    q = db.query(RegistroProduccion).filter(
-        RegistroProduccion.fecha >= desde, RegistroProduccion.fecha < hasta,
-    )
-    if maquina_id is not None:
-        q = q.filter(RegistroProduccion.maquina == maquina_id)
-    registros = q.all()
+    base = _base_rango(db, desde, hasta, maquina_id)
+    clave = (lambda d: lunes_de(d).isoformat()) if granularidad == "semana" else (lambda d: d.isoformat())
+    por_bucket = kpis_por_bucket(celdas(base, clave))
 
-    maquinas = {m.Id: m for m in db.query(Maquina).all()}
-
-    # Agrupar producción por periodo
-    bucket: Dict[str, Dict[str, Any]] = {}
-    for r in registros:
-        if not r.fecha:
-            continue
-        key = _periodo_clave(r.fecha, granularidad)
-        slot = bucket.setdefault(key, {"periodo": key, "buenas": 0, "clase_b": 0, "desecho": 0, "n": 0, "maquinas": set()})
-        slot["buenas"] += int(r.produccion or 0)
-        slot["clase_b"] += int(r.clase_b or 0)
-        slot["desecho"] += int(r.desecho or 0)
-        slot["n"] += 1
-        slot["maquinas"].add(r.maquina)
-
-    # Para cada bucket calcular horas operativas hábiles y KPI
     puntos: List[Dict[str, Any]] = []
-    for key, slot in sorted(bucket.items()):
-        if granularidad == "dia":
-            ini = datetime.fromisoformat(key)
-            fin = ini + timedelta(days=1)
+    for key, k in sorted(por_bucket.items()):
+        if k.vol_registros == 0 and k.horas_planificadas == 0:
+            continue
+        if kpi == "produccion":
+            valor = float(k.vol_buena + k.vol_clase_b + k.vol_desecho)
+        elif kpi == "throughput":
+            valor = _safe_div(k.produccion_real, k.horas_marcha)
+        elif kpi == "calidad":
+            valor = _safe_div(k.buena, k.produccion_total)
         else:
-            ini = datetime.fromisoformat(key)
-            fin = ini + timedelta(days=7)
-        ini = max(ini, desde)
-        fin = min(fin, hasta)
-        horas_periodo = operative_hours_between(ini, fin)
-
-        # Capacidad efectiva: si se filtra una sola máquina, usa su capacidad; si no, suma de capacidades distintas
-        if maquina_id is not None:
-            cap = maquinas.get(maquina_id).capacidad_hora if maquinas.get(maquina_id) else 0
-            horas_op = horas_periodo
-        else:
-            ids = slot["maquinas"]
-            cap = sum((maquinas[i].capacidad_hora or 0) for i in ids if i in maquinas)
-            horas_op = horas_periodo  # asume mismo calendario para todas
-
-        valor = _calcular_kpi_punto(
-            kpi,
-            slot["buenas"], slot["clase_b"], slot["desecho"],
-            cap or 0, horas_op or 0,
-        )
+            valor = _safe_div(k.produccion_real, k.produccion_teorica_marcha)
         puntos.append({
             "periodo": key,
             "valor": round(valor, 4) if valor is not None else None,
-            "n_registros": slot["n"],
-            "horas_operativas": round(horas_op, 2),
+            "n_registros": k.vol_registros,
+            "horas_planificadas": round(k.horas_planificadas, 2),
+            "horas_marcha": round(k.horas_marcha, 2),
         })
 
     return {
@@ -832,8 +773,11 @@ ANTHROPIC_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_oee_breakdown",
         "description": (
-            "Calcula OEE (Disponibilidad × Rendimiento × Calidad) para una máquina en un rango. "
-            "Devuelve los 3 componentes por separado más tiempos, unidades y notas. "
+            "Calcula OEE (Disponibilidad × Rendimiento × Calidad = buenas / teórica planificada) para una "
+            "máquina en un rango, con el mismo cálculo que el portal: tiempo planificado por turnos "
+            "(T1 06-14, T2 14-22, T3 22-06; programados por Planeación o deducidos de la producción), "
+            "Rendimiento sobre tiempo de marcha. Devuelve los componentes, Utilización y TEEP, tiempos, "
+            "unidades y notas. "
             "Úsala cuando el usuario pregunte por OEE, disponibilidad, eficiencia, rendimiento o calidad "
             "de una máquina específica en un periodo."
         ),
@@ -850,8 +794,9 @@ ANTHROPIC_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_paradas_pareto",
         "description": (
-            "Pareto de paradas: agrupa por motivo, suma horas hábiles consumidas, calcula % y % acumulado. "
-            "Úsala para análisis 80/20 de tiempo perdido por mantenimiento, limpieza, etc."
+            "Pareto de las horas de parada que descuenta la Disponibilidad (tickets de mantenimiento dentro "
+            "de los turnos planificados + turnos programados sin reporte), por motivo, con % y % acumulado. "
+            "Úsala para análisis 80/20 del tiempo perdido."
         ),
         "input_schema": {
             "type": "object",

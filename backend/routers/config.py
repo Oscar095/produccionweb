@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import cast, NVARCHAR
 from sqlalchemy.orm import Session
@@ -6,7 +6,7 @@ from database import get_db
 from auth import get_current_user, require_roles
 from models.production import Maquina, CentroCostos
 from models.maintenance import EstadoMaquina
-from models.planning import RutaSiesa, MetaKPI
+from models.planning import RutaSiesa, MetaKPI, CapacidadNominal, Usuario
 from schemas.config import (
     MaquinaCreate, MaquinaUpdate, MaquinaOut,
     CentroCostosOut, EstadoMaquinaOut,
@@ -17,7 +17,30 @@ from schemas.config import (
 router = APIRouter(prefix="/api/config", tags=["config"])
 
 
-def _maquina_to_out(m: Maquina) -> MaquinaOut:
+def _nominal(db: Session, maquina_id: int) -> Optional[int]:
+    fila = db.query(CapacidadNominal).filter(CapacidadNominal.maquina_id == maquina_id).first()
+    return fila.capacidad_nominal_hora if fila else None
+
+
+def _guardar_nominal(db: Session, maquina_id: int, valor: Optional[int], usuario_id: Optional[int]) -> None:
+    """> 0 crea o actualiza · 0 borra · None no toca. No hace commit."""
+    if valor is None:
+        return
+    if valor < 0:
+        raise HTTPException(status_code=400, detail="La capacidad nominal no puede ser negativa")
+    fila = db.query(CapacidadNominal).filter(CapacidadNominal.maquina_id == maquina_id).first()
+    if valor == 0:
+        if fila:
+            db.delete(fila)
+        return
+    if fila:
+        fila.capacidad_nominal_hora = valor
+        fila.updated_by = usuario_id
+    else:
+        db.add(CapacidadNominal(maquina_id=maquina_id, capacidad_nominal_hora=valor, updated_by=usuario_id))
+
+
+def _maquina_to_out(m: Maquina, nominal: Optional[int] = None) -> MaquinaOut:
     return MaquinaOut(
         id=m.Id,
         nombre=m.nombre or "",
@@ -29,6 +52,7 @@ def _maquina_to_out(m: Maquina) -> MaquinaOut:
         rutas_siesa_id=m.rutas_siesa_id,
         rutas_siesa_nombre=m.ruta_siesa_obj.nombre_ruta if m.ruta_siesa_obj else None,
         calcula_capacidad=bool(m.calcula_capacidad) if m.calcula_capacidad is not None else True,
+        capacidad_nominal_hora=nominal,
     )
 
 
@@ -37,14 +61,18 @@ def _maquina_to_out(m: Maquina) -> MaquinaOut:
 @router.get("/maquinas", response_model=List[MaquinaOut])
 def list_maquinas(db: Session = Depends(get_db), _=Depends(get_current_user)):
     maquinas = db.query(Maquina).order_by(Maquina.Id).all()
-    return [_maquina_to_out(m) for m in maquinas]
+    nominales = {
+        mid: cap for mid, cap in
+        db.query(CapacidadNominal.maquina_id, CapacidadNominal.capacidad_nominal_hora).all()
+    }
+    return [_maquina_to_out(m, nominales.get(m.Id)) for m in maquinas]
 
 
 @router.post("/maquinas", response_model=MaquinaOut)
 def create_maquina(
     body: MaquinaCreate,
     db: Session = Depends(get_db),
-    _=Depends(require_roles("Administrador")),
+    current_user: Usuario = Depends(require_roles("Administrador")),
 ):
     cc = db.query(CentroCostos).filter(CentroCostos.Id == body.centro_costos_id).first()
     if not cc:
@@ -66,9 +94,11 @@ def create_maquina(
             calcula_capacidad=body.calcula_capacidad,
         )
         db.add(m)
+        db.flush()
+        _guardar_nominal(db, m.Id, body.capacidad_nominal_hora, current_user.id)
         db.commit()
         db.refresh(m)
-        return _maquina_to_out(m)
+        return _maquina_to_out(m, _nominal(db, m.Id))
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Error al crear máquina: {str(e)}")
@@ -79,7 +109,7 @@ def update_maquina(
     maquina_id: int,
     body: MaquinaUpdate,
     db: Session = Depends(get_db),
-    _=Depends(require_roles("Administrador", "Supervisor")),
+    current_user: Usuario = Depends(require_roles("Administrador", "Supervisor")),
 ):
     m = db.query(Maquina).filter(Maquina.Id == maquina_id).first()
     if not m:
@@ -108,10 +138,11 @@ def update_maquina(
         m.rutas_siesa_id = None
     if body.calcula_capacidad is not None:
         m.calcula_capacidad = body.calcula_capacidad
+    _guardar_nominal(db, m.Id, body.capacidad_nominal_hora, current_user.id)
 
     db.commit()
     db.refresh(m)
-    return _maquina_to_out(m)
+    return _maquina_to_out(m, _nominal(db, m.Id))
 
 
 # ─── Centros de costos ────────────────────────────────────────────────────────

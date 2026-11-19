@@ -16,6 +16,7 @@ from models import *   # registra todos los modelos con Base
 from models.planning import (
     Usuario, Asignacion, ParadaProgramada, ResumenSemanal,
     Rol, RolPermiso, RutaSiesa, KanbanPrioridad, KanbanCheck, MetaKPI, OpCierre,
+    TurnoProgramado, CapacidadNominal,
 )
 
 from routers import auth, gantt, production, maintenance, planning, reports, roles, config, koski_ia, indicadores, analitica
@@ -78,6 +79,8 @@ def startup():
             KanbanCheck.__table__,
             MetaKPI.__table__,
             OpCierre.__table__,
+            TurnoProgramado.__table__,
+            CapacidadNominal.__table__,
         ],
         checkfirst=True,
     )
@@ -88,6 +91,8 @@ def startup():
         _METAS_DEFAULT = [
             ("tasa_servicio",  "Tasa de Servicio",       95.0),
             ("disponibilidad", "Disponibilidad Equipos",  90.0),
+            # Sólo paradas de mantenimiento correctivo, sobre las horas con demanda
+            ("disponibilidad_mant", "Disponibilidad Mantenimiento", 90.0),
             ("eficiencia",     "Eficiencia Equipos",      80.0),
             ("calidad",        "Calidad Equipos",         95.0),
             ("oee",            "OEE Equipos",             68.0),

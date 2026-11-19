@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from auth import get_current_user
 from database import get_db
-from models.production import OpNumero, RegistroProduccion
+from models.production import Maquina, OpNumero, RegistroProduccion
 from routers.indicadores import _MESES_LARGO, _bounds_mes, _meta_para, _parse_mes
 from schemas.analitica import (
     BucketOut,
@@ -42,6 +42,7 @@ from schemas.analitica import (
     ParticipacionOut,
     PerdidasOut,
     PeriodoOut,
+    ProduccionOut,
     PuntoTendenciaOut,
     RankingOut,
     ResumenOut,
@@ -49,6 +50,7 @@ from schemas.analitica import (
     VolumenesOut,
 )
 from services import analitica_service as A
+from services.produccion_service import analisis_produccion
 
 router = APIRouter(prefix="/api/analitica", tags=["analitica"])
 
@@ -58,7 +60,7 @@ KPI_LABELS = {
     "oee": "OEE",
     "tasa_servicio": "Tasa de Servicio",
     "disponibilidad": "Disponibilidad",
-    "eficiencia": "Eficiencia",
+    "eficiencia": "Rendimiento",
     "calidad": "Calidad",
 }
 
@@ -302,11 +304,20 @@ def get_resumen(
             produccion_total=ks.produccion_total,
             produccion_real=ks.produccion_real,
             produccion_teorica=round(ks.produccion_teorica, 1),
-            horas_operativas=round(ks.horas_operativas, 1),
+            horas_operativas=round(ks.horas_planificadas, 1),
             horas_parada=round(ks.horas_parada, 1),
+            horas_marcha=round(ks.horas_marcha, 1),
+            horas_sin_reporte=round(ks.horas_sin_reporte, 1),
+            horas_mant_planificado=round(ks.horas_mant_planificado, 1),
+            horas_plantilla=round(ks.horas_plantilla, 1),
+            utilizacion_pct=ks.utilizacion,
+            teep_pct=ks.teep,
+            produccion_buena_planta=ks.vol_buena,
+            produccion_total_planta=ks.vol_buena + ks.vol_clase_b + ks.vol_desecho,
+            n_maquinas_planta=ks.vol_maquinas,
             n_maquinas=ks.n_maquinas,
             n_registros=ks.n_registros,
-            dias_con_registro=ks.dias,
+            dias_con_registro=ks.dias_con_registro,
             ops_comprometidas=tasa_total,
             ops_atrasadas=tasa_atrasadas,
         ),
@@ -475,6 +486,10 @@ def get_ranking(
         nombre = bundle.motivos.get(ev.motivo_id or -1) or "Sin motivo"
         horas_motivo.setdefault(ev.maquina_id, {})
         horas_motivo[ev.maquina_id][nombre] = horas_motivo[ev.maquina_id].get(nombre, 0.0) + horas
+    for (mid, d), horas in bundle.sin_reporte.items():
+        if ini_d <= d <= fin_d:
+            horas_motivo.setdefault(mid, {})
+            horas_motivo[mid][A.ETIQUETA_SIN_REPORTE] = horas_motivo[mid].get(A.ETIQUETA_SIN_REPORTE, 0.0) + horas
     for mid, mapa in horas_motivo.items():
         nombre, horas = max(mapa.items(), key=lambda kv: kv[1])
         motivo_top[mid] = (nombre, round(horas, 1))
@@ -551,6 +566,13 @@ def get_ranking(
         for mid, k in actual.items():
             info = bundle.maquinas.get(mid)
             nombre = info.nombre if info else f"#{mid}"
+            if info is not None and not info.cuenta_capacidad:
+                excluidas.append(ExcluidaOut(
+                    maquina_id=mid, maquina_nombre=nombre,
+                    motivo="Sin capacidad configurada: fuera de los indicadores de equipo",
+                    base_horas=round(k.horas_operativas, 1),
+                ))
+                continue
             if mid not in con_base:
                 excluidas.append(ExcluidaOut(
                     maquina_id=mid, maquina_nombre=nombre,
@@ -567,7 +589,11 @@ def get_ranking(
 
             valor = k.valor(kpi)
             gap = round(valor - meta, 1) if meta is not None else None
-            base_impacto = k.produccion_total if kpi == "calidad" else k.produccion_teorica
+            base_impacto = (
+                k.produccion_total if kpi == "calidad"
+                else k.produccion_teorica_marcha if kpi == "eficiencia"
+                else k.produccion_teorica
+            )
             prev = previo.get(mid)
 
             pilar = None
@@ -636,10 +662,10 @@ def get_ranking(
 
 def _motivo_sin_base(kpi: str) -> str:
     return {
-        "eficiencia": "Sin capacidad configurada (capacidad_hora = 0 o calcula_capacidad = False)",
+        "eficiencia": "Sin tiempo de marcha en el período (todo el tiempo planificado fue parada)",
         "calidad": "Sin producción registrada en el período",
-        "disponibilidad": "Sin horas operativas en el período",
-        "oee": "Falta base en alguno de los tres pilares (D, R o Q)",
+        "disponibilidad": "Sin turnos planificados en el período",
+        "oee": "Sin turnos planificados en el período",
     }.get(kpi, "Sin base en el período")
 
 
@@ -805,6 +831,47 @@ def _armar_participacion(
     )
 
 
+# ── /produccion ─────────────────────────────────────────────
+
+@router.get("/produccion", response_model=ProduccionOut)
+def get_produccion(
+    mes: Optional[str] = Query(default=None),
+    ytd: bool = Query(default=False),
+    maquina_id: Optional[int] = Query(default=None),
+    ruta_id: Optional[int] = Query(default=None),
+    centros: Optional[str] = Query(
+        default=None, description="Procesos (ids de centros de costos) separados por coma. Vacío = todos.",
+    ),
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+):
+    """
+    Indicadores de producción: serie diaria por turno (mensual) o mensual (acumulado),
+    comparativo al mismo corte, proyección al cierre, por turno, proceso, máquina,
+    operario y líder. Ver services/produccion_service.py.
+
+    Filtros: la máquina manda sobre ruta y procesos; ruta y procesos se combinan.
+    """
+    try:
+        centro_ids = {int(x) for x in (centros or "").split(",") if x.strip()}
+    except ValueError:
+        raise HTTPException(status_code=400, detail="'centros' debe ser una lista de ids separados por coma")
+    p = Periodo(mes, ytd)
+    maquina_ids = None
+    if maquina_id is None and centro_ids:
+        maquina_ids = {
+            mid for (mid,) in db.query(Maquina.Id).filter(Maquina.centro_costos_id.in_(centro_ids)).all()
+        }
+        if ruta_id is not None:
+            maquina_ids &= A.maquina_ids_de_ruta(db, ruta_id)
+    return analisis_produccion(
+        db, p.inicio, p.fin_acotado, p.fin_completo.date(), ytd, p.label,
+        maquina_id=maquina_id,
+        ruta_id=ruta_id if maquina_id is None and maquina_ids is None else None,
+        maquina_ids=maquina_ids,
+    )
+
+
 # ── /perdidas ───────────────────────────────────────────────
 
 @router.get("/perdidas", response_model=PerdidasOut)
@@ -817,27 +884,27 @@ def get_perdidas(
     _=Depends(get_current_user),
 ):
     """
-    Cascada de pérdidas del OEE, en unidades.
+    Cascada de pérdidas del OEE, en unidades, reconciliada con lo producido:
 
-    Se deriva de los tres pilares y no de sumas crudas, de modo que
-    `buenas_equivalentes / produccion_teorica` es exactamente el OEE publicado.
+        teórica              = capacidad × horas planificadas
+        − pérdida Disponib.  = capacidad × horas de parada
+        − pérdida Rendim.    = capacidad × horas de marcha − producción real
+        − pérdida Calidad    = clase B + desecho
+        = unidades buenas      (las que efectivamente salieron)
 
-    OJO: `teórica × D × R` NO es la producción real observada — Eficiencia no
-    descuenta paradas (ya las cobra Disponibilidad). Por eso se devuelve además
-    `observado`, y la UI debe rotular la cascada como "salida esperada según los
-    pilares" con lo observado en un pie de reconciliación.
+    `buenas / teórica` es exactamente el OEE publicado. Si el Rendimiento supera
+    el 100 %, la pérdida de rendimiento sale negativa: se devuelve tal cual porque
+    señala un estándar de capacidad bajo o tickets más largos que la parada real.
     """
     p = Periodo(mes, ytd)
     bundle, _ = _cargar(db, p.inicio, p.fin_acotado, maquina_id, ruta_id)
     ks = _kpis_rango(bundle, p.inicio.date(), p.fin_acotado.date())
 
     teorica = ks.produccion_teorica
-    d, r, q = ks.disponibilidad / 100.0, ks.eficiencia / 100.0, ks.calidad / 100.0
-
-    perd_d = teorica * (1 - d)
-    perd_r = teorica * d * (1 - r)
-    perd_q = teorica * d * r * (1 - q)
-    buenas = teorica * d * r * q
+    perd_d = teorica - ks.produccion_teorica_marcha
+    perd_r = ks.produccion_teorica_marcha - ks.produccion_real
+    perd_q = ks.produccion_real - ks.buena
+    buenas = float(ks.buena)
 
     def _pct(v: float) -> float:
         return round(v / teorica * 100, 1) if teorica > 0 else 0.0
@@ -850,11 +917,11 @@ def get_perdidas(
                         base=round(teorica - perd_d, 1), pct=_pct(perd_d)),
         EtapaCascadaOut(clave="perdida_rendimiento", label="Pérdida por Rendimiento",
                         tipo="perdida", valor=round(perd_r, 1),
-                        base=round(teorica * d - perd_r, 1), pct=_pct(perd_r)),
+                        base=round(teorica - perd_d - perd_r, 1), pct=_pct(perd_r)),
         EtapaCascadaOut(clave="perdida_calidad", label="Pérdida por Calidad",
                         tipo="perdida", valor=round(perd_q, 1),
-                        base=round(teorica * d * r - perd_q, 1), pct=_pct(perd_q)),
-        EtapaCascadaOut(clave="buenas", label="Buenas equivalentes", tipo="resultado",
+                        base=round(buenas, 1), pct=_pct(perd_q)),
+        EtapaCascadaOut(clave="buenas", label="Unidades buenas", tipo="resultado",
                         valor=round(buenas, 1), base=0.0, pct=_pct(buenas)),
     ]
 
@@ -894,23 +961,35 @@ def get_pareto_paradas(
     _=Depends(get_current_user),
 ):
     """
-    Regla 80/20 de las horas de parada, desde `dbo.solicitudes_mantenimiento` —
-    la misma fuente que alimenta el KPI de Disponibilidad, así que el Pareto
-    explica exactamente las horas que ese KPI descuenta.
+    Regla 80/20 de las horas de parada que descuenta la Disponibilidad: tickets
+    de `dbo.solicitudes_mantenimiento` dentro de los turnos planificados y, en
+    semanas programadas, los turnos programados sin reporte («Sin reporte»). Sólo
+    máquinas con capacidad configurada, el mismo universo del indicador.
 
-    MTTR = horas de parada / tickets. MTBF = horas operativas / tickets.
+    MTTR = horas de ticket / tickets. MTBF = horas de marcha / tickets.
     """
     p = Periodo(mes, ytd)
     ini_d, fin_d = p.inicio.date(), p.fin_acotado.date()
     bundle, _ = _cargar(db, p.inicio, p.fin_acotado, maquina_id, ruta_id)
     ks = _kpis_rango(bundle, ini_d, fin_d)
 
+    def _cuenta(mid: int) -> bool:
+        info = bundle.maquinas.get(mid)
+        return info is not None and info.cuenta_capacidad
+
     grupos: dict[str, tuple[str, float, int]] = {}
     total_horas = 0.0
+    horas_tickets = 0.0
     n_tickets = 0
     abiertos = 0
 
+    def _sumar(clave: str, etiqueta: str, horas: float, eventos: int) -> None:
+        etq, h_acc, n_acc = grupos.get(clave, (etiqueta, 0.0, 0))
+        grupos[clave] = (etq, h_acc + horas, n_acc + eventos)
+
     for ev in bundle.paradas:
+        if not _cuenta(ev.maquina_id):
+            continue
         horas = sum(h for d, h in ev.por_dia.items() if ini_d <= d <= fin_d)
         if horas <= 0:
             continue
@@ -918,6 +997,7 @@ def get_pareto_paradas(
         if ev.abierto:
             abiertos += 1
         total_horas += horas
+        horas_tickets += horas
 
         if dimension == "motivo":
             clave = str(ev.motivo_id or 0)
@@ -929,9 +1009,17 @@ def get_pareto_paradas(
             clave = str(ev.maquina_id)
             info = bundle.maquinas.get(ev.maquina_id)
             etiqueta = info.nombre if info else f"#{ev.maquina_id}"
+        _sumar(clave, etiqueta, horas, 1)
 
-        etq, h_acc, n_acc = grupos.get(clave, (etiqueta, 0.0, 0))
-        grupos[clave] = (etq, h_acc + horas, n_acc + 1)
+    # Turnos programados sin reporte: también los descuenta la Disponibilidad.
+    for (mid, d), horas in bundle.sin_reporte.items():
+        if not (ini_d <= d <= fin_d) or not _cuenta(mid) or horas <= 0:
+            continue
+        total_horas += horas
+        if dimension == "maquina":
+            _sumar(str(mid), bundle.maquinas[mid].nombre, horas, 0)
+        else:
+            _sumar("__sin_reporte__", A.ETIQUETA_SIN_REPORTE, horas, 0)
 
     orden = sorted(grupos.items(), key=lambda kv: kv[1][1], reverse=True)
     items: list[ItemParetoOut] = []
@@ -961,8 +1049,8 @@ def get_pareto_paradas(
         total_horas=round(total_horas, 1),
         n_tickets=n_tickets,
         tickets_abiertos=abiertos,
-        mttr_h=round(total_horas / n_tickets, 2) if n_tickets else 0.0,
-        mtbf_h=round(ks.horas_operativas / n_tickets, 2) if n_tickets else 0.0,
+        mttr_h=round(horas_tickets / n_tickets, 2) if n_tickets else 0.0,
+        mtbf_h=round(ks.horas_marcha / n_tickets, 2) if n_tickets else 0.0,
         items=items,
     )
 
@@ -1063,7 +1151,11 @@ def get_heatmap(
             k = periodo_maq.get(mid)
             promedio = k.valor(kpi) if k and A.tiene_base(k, kpi) else 0.0
             base = round(k.horas_operativas, 1) if k else 0.0
-            carga = round(k.produccion_total if kpi == "calidad" else k.produccion_teorica, 1) if k else 0.0
+            carga = round(
+                k.produccion_total if kpi == "calidad"
+                else k.produccion_teorica_marcha if kpi == "eficiencia"
+                else k.produccion_teorica, 1,
+            ) if k else 0.0
             # Sólo es una carencia de configuración si el KPI depende de la
             # capacidad; Calidad se mide sobre producción real y no la necesita.
             if kpi != "calidad":

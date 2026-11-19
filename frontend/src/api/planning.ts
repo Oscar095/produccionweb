@@ -69,3 +69,34 @@ export const getOpsAbiertas = (): Promise<OpAbierta[]> =>
 
 export const cerrarOPsMasivo = (op_doctos: number[]) =>
   api.post('/api/planning/cerrar-ops-masivo', { op_doctos }).then(r => r.data)
+
+// ── Programación de turnos (base de tiempo del OEE) ─────────
+
+export interface MaquinaTurnos {
+  maquina_id: number
+  maquina_nombre: string
+  centro: string | null
+  capacidad_hora: number
+  programados: Record<string, number[]>    // fecha ISO → turnos programados
+  con_registro: Record<string, number[]>   // fecha ISO → turnos con producción reportada
+}
+
+export interface SemanaTurnos {
+  semana_inicio: string
+  dias: string[]
+  programada: boolean      // false → el OEE deduce los turnos de la producción
+  total_turnos: number
+  maquinas: MaquinaTurnos[]
+}
+
+export interface TurnoProgramado {
+  maquina_id: number
+  fecha: string            // día productivo (06:00 → 06:00)
+  turno: number            // 1: 06-14 · 2: 14-22 · 3: 22-06
+}
+
+export const getTurnosSemana = (semana: string) =>
+  api.get<SemanaTurnos>('/api/planning/turnos', { params: { semana } }).then(r => r.data)
+
+export const guardarTurnosSemana = (semana_inicio: string, turnos: TurnoProgramado[]) =>
+  api.put<SemanaTurnos>('/api/planning/turnos', { semana_inicio, turnos }).then(r => r.data)

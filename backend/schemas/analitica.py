@@ -67,10 +67,20 @@ class VolumenesOut(BaseModel):
     desecho_und: int
     produccion_total: int
     produccion_real: int
-    produccion_teorica: float
-    horas_operativas: float
-    horas_parada: float
-    n_maquinas: int
+    produccion_teorica: float          # capacidad × horas planificadas
+    horas_operativas: float            # horas planificadas (turnos)
+    horas_parada: float                # tickets + sin reporte
+    horas_marcha: float = 0.0          # planificadas − paradas: base del Rendimiento
+    horas_sin_reporte: float = 0.0     # turnos programados sin producción ni ticket
+    horas_mant_planificado: float = 0.0
+    horas_plantilla: float = 0.0       # L-V 3 turnos + sáb T1: base de Utilización
+    utilizacion_pct: float = 0.0
+    teep_pct: float = 0.0
+    # Toda la planta, incluidas las máquinas sin capacidad (fuera del OEE)
+    produccion_buena_planta: int = 0
+    produccion_total_planta: int = 0
+    n_maquinas_planta: int = 0
+    n_maquinas: int                    # máquinas del universo OEE (con capacidad)
     n_registros: int
     dias_con_registro: int
     ops_comprometidas: int
@@ -247,3 +257,122 @@ class HeatmapOut(BaseModel):
     carga_label: str = "Capacidad del período"
     carga_unidad: str = "und"
     carga_total: float = 0.0
+
+
+# ── /produccion ─────────────────────────────────────────────
+# Unidades: lo que se reporta en dbo.registro_produccion (desecho también en
+# unidades). Los totales de planta suman máquinas de productos distintos: sirven
+# como volumen, no para comparar personas — para eso está el Rendimiento.
+
+class PuntoProduccionOut(BaseModel):
+    clave: str                     # YYYY-MM-DD (día productivo) o YYYY-MM (mes)
+    label: str
+    buenas: int
+    t1: int                        # buenas por turno (06–14, 14–22, 22–06)
+    t2: int
+    t3: int
+    clase_b: int
+    desecho: int
+    acumulado: int                 # buenas acumuladas hasta este punto
+    acumulado_anterior: Optional[int] = None   # mismo punto del período de comparación
+    futuro: bool = False           # punto posterior al corte (todavía sin datos)
+
+
+class TotalesProduccionOut(BaseModel):
+    buenas: int
+    clase_b: int
+    desecho: int
+    total: int
+    calidad_pct: Optional[float] = None
+    rendimiento_pct: Optional[float] = None   # el mismo de la pestaña Rendimiento
+    dias_con_produccion: int
+    promedio_dia: Optional[float] = None      # buenas ÷ días con producción
+    mejor_dia: Optional[str] = None           # YYYY-MM-DD
+    mejor_dia_buenas: Optional[int] = None
+    n_maquinas: int
+    n_operarios: int
+    n_lideres: int
+    n_registros: int
+
+
+class ComparativoProduccionOut(BaseModel):
+    label: str                     # p. ej. "Octubre 2026 al día 18"
+    buenas: int
+    variacion_pct: Optional[float] = None
+
+
+class ProyeccionProduccionOut(BaseModel):
+    buenas: int                    # al ritmo actual, por horas de plantilla
+    horas_plantilla_transcurridas: float
+    horas_plantilla_periodo: float
+
+
+class TurnoProduccionOut(BaseModel):
+    turno: int
+    label: str
+    buenas: int
+    total: int
+    calidad_pct: Optional[float] = None
+    rendimiento_pct: Optional[float] = None
+    turnos: int                    # turnos-máquina con producción
+
+
+class ProcesoProduccionOut(BaseModel):
+    """Centro de costos. Procesos distintos (troquelado, formado, impresión) no se suman."""
+    centro_id: Optional[int] = None
+    nombre: str
+    buenas: int
+    total: int
+    participacion_pct: float
+    maquinas: int
+    turnos: int
+    calidad_pct: Optional[float] = None
+    rendimiento_pct: Optional[float] = None
+
+
+class MaquinaProduccionOut(BaseModel):
+    maquina_id: int
+    nombre: str
+    buenas: int
+    clase_b: int
+    desecho: int
+    total: int
+    participacion_pct: float       # de las buenas del período
+    dias: int
+    turnos: int
+    buenas_por_turno: Optional[float] = None
+    calidad_pct: Optional[float] = None
+    rendimiento_pct: Optional[float] = None
+    capacidad_hora: Optional[int] = None
+
+
+class PersonaProduccionOut(BaseModel):
+    persona_id: int
+    nombre: str
+    turnos: int                    # turnos (día + turno) con registros
+    maquinas: int                  # máquinas distintas
+    maquinas_por_turno: float
+    operarios: Optional[int] = None   # sólo líderes: operarios distintos a cargo
+    buenas: int
+    clase_b: int
+    desecho: int
+    total: int
+    buenas_por_turno: float
+    calidad_pct: Optional[float] = None
+    rendimiento_pct: Optional[float] = None
+    horas_marcha: float            # horas de marcha atribuidas (base del Rendimiento)
+
+
+class ProduccionOut(BaseModel):
+    periodo: PeriodoOut
+    granularidad: Literal["dia", "mes"]
+    corte: str                     # último momento con datos (ISO)
+    totales: TotalesProduccionOut
+    comparativo: Optional[ComparativoProduccionOut] = None
+    proyeccion: Optional[ProyeccionProduccionOut] = None
+    serie: List[PuntoProduccionOut]
+    por_turno: List[TurnoProduccionOut]
+    por_proceso: List[ProcesoProduccionOut]
+    por_maquina: List[MaquinaProduccionOut]
+    operarios: List[PersonaProduccionOut]
+    lideres: List[PersonaProduccionOut]

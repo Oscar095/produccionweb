@@ -47,7 +47,7 @@ Indicadores típicos en KOS y su fórmula canónica:
 
 | Indicador | Fórmula | Notas |
 |-----------|---------|-------|
-| **Disponibilidad (D)** | Tiempo Operativo / Tiempo Planificado | Tiempo Planificado = horas hábiles (Lun-Vie 24h) − paradas planeadas |
+| **Disponibilidad (D)** | Tiempo Operativo / Tiempo Planificado | Tiempo Planificado = turnos (T1 06-14, T2 14-22, T3 22-06) programados por Planeación, o deducidos de la producción si la semana no se programó, menos mantenimiento planificado. Día productivo 06:00 → 06:00 |
 | **Rendimiento (R)** | (Unidades producidas × Tiempo ciclo ideal) / Tiempo Operativo | Requiere tiempo ciclo por producto/máquina |
 | **Calidad (Q)** | Unidades buenas / Unidades producidas | Si no hay registro de rechazo, decláralo |
 | **OEE** | D × R × Q | World-class >85%, típico 40–60% |

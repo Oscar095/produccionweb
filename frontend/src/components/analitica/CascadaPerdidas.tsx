@@ -3,20 +3,35 @@ import {
 } from 'recharts'
 import type { PerdidasData } from '../../api/analitica'
 import { Th, EstadoVacio } from './ChartCard'
-import { EJE_TICK, PERDIDA, REJILLA, SERIE_1, TOOLTIP_STYLE, fmtNum } from './viz'
+import { EJE_TICK, OK, PERDIDA, REJILLA, SERIE_1, TOOLTIP_STYLE, fmtNum } from './viz'
 
 /**
  * Cascada (waterfall) de las pérdidas del OEE, en unidades.
  *
  * Se dibuja con dos barras apiladas: una base transparente que posiciona la
  * barra a la altura correcta y encima la magnitud visible.
+ *
+ * Una pérdida puede ser negativa (Rendimiento > 100 %: la máquina produjo más
+ * que su estándar en el tiempo que figuraba en marcha). `base` es siempre el
+ * nivel DESPUÉS de la etapa, así que la barra va de min(antes, después) con
+ * altura |valor|, en verde.
  */
 export default function CascadaPerdidas({ data, altura = 300 }: { data: PerdidasData; altura?: number }) {
   if (!data.produccion_teorica) {
     return <EstadoVacio mensaje="Sin capacidad teórica en el período — no hay pérdidas que descomponer." />
   }
 
-  const datos = data.etapas.map(e => ({ ...e, corta: e.label.replace('Pérdida por ', '') }))
+  const datos = data.etapas.map(e => {
+    const ganancia = e.tipo === 'perdida' && e.valor < 0
+    return {
+      ...e,
+      corta: e.label.replace('Pérdida por ', ''),
+      ganancia,
+      // Recharts apila los negativos desde cero: se dibuja siempre en positivo.
+      base: ganancia ? e.base + e.valor : e.base,
+      alto: Math.abs(e.valor),
+    }
+  })
 
   return (
     <>
@@ -43,9 +58,11 @@ export default function CascadaPerdidas({ data, altura = 300 }: { data: Perdidas
           <Tooltip
             cursor={{ fill: 'rgba(0,0,0,0.03)' }}
             contentStyle={TOOLTIP_STYLE}
-            formatter={(val: unknown, key: unknown) =>
-              key === 'base' ? [null, null] : [`${fmtNum(val as number, 1)} und`, 'Unidades']
-            }
+            formatter={(val: unknown, key: unknown, item: unknown) => {
+              if (key === 'base') return [null, null]
+              const ganancia = (item as { payload?: { ganancia?: boolean } })?.payload?.ganancia
+              return [`${ganancia ? '+' : ''}${fmtNum(val as number, 1)} und`, ganancia ? 'Sobre el estándar' : 'Unidades']
+            }}
             labelFormatter={(_l: unknown, payload: readonly unknown[]) => {
               const p = (payload?.[0] as { payload?: { label: string; pct: number } })?.payload
               return p ? `${p.label} · ${p.pct}% de la teórica` : ''
@@ -53,9 +70,9 @@ export default function CascadaPerdidas({ data, altura = 300 }: { data: Perdidas
           />
           {/* Base invisible: sólo eleva la barra visible hasta su punto de partida */}
           <Bar dataKey="base" stackId="c" fill="transparent" isAnimationActive={false} />
-          <Bar dataKey="valor" stackId="c" radius={[4, 4, 0, 0]} maxBarSize={64}>
+          <Bar dataKey="alto" stackId="c" radius={[4, 4, 0, 0]} maxBarSize={64}>
             {datos.map(e => (
-              <Cell key={e.clave} fill={e.tipo === 'perdida' ? PERDIDA : SERIE_1} />
+              <Cell key={e.clave} fill={e.ganancia ? OK : e.tipo === 'perdida' ? PERDIDA : SERIE_1} />
             ))}
           </Bar>
         </BarChart>
@@ -96,12 +113,15 @@ export function TablaCascada({ data }: { data: PerdidasData }) {
             className={`border-b border-slate-50 ${i % 2 === 0 ? 'bg-white' : 'bg-slate-50/30'}`}
           >
             <td className="py-2 px-3 text-slate-700 font-medium">
-              {e.tipo === 'perdida' ? '− ' : ''}{e.label}
+              {e.tipo === 'perdida' ? (e.valor < 0 ? '+ ' : '− ') : ''}{e.label}
+              {e.tipo === 'perdida' && e.valor < 0 && (
+                <span className="text-xs text-slate-400 font-normal"> (sobre el estándar)</span>
+              )}
             </td>
             <td className={`py-2 px-3 text-right tabular-nums ${
-              e.tipo === 'perdida' ? 'text-rose-600' : 'text-slate-700'
+              e.tipo !== 'perdida' ? 'text-slate-700' : e.valor < 0 ? 'text-emerald-600' : 'text-rose-600'
             }`}>
-              {fmtNum(e.valor, 1)}
+              {fmtNum(Math.abs(e.valor), 1)}
             </td>
             <td className="py-2 px-3 text-right tabular-nums text-slate-500">{e.pct}%</td>
           </tr>

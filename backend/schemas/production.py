@@ -73,10 +73,16 @@ class KPIProduccionOut(BaseModel):
 class MaquinaAvailabilityOut(BaseModel):
     maquina_id: int
     maquina_nombre: Optional[str] = None
-    dias_trabajados: int
-    horas_disponibles: float
-    horas_parada: float
+    dias_trabajados: int               # días con registro de producción
+    horas_disponibles: float           # horas planificadas (turnos, sin mantenimiento planificado)
+    horas_parada: float                # tickets + sin reporte dentro de lo planificado
+    horas_sin_reporte: float = 0.0     # turnos programados sin producción ni ticket
+    horas_parada_mant: float = 0.0     # tickets con asunto Mantenimiento (correctivo)
+    horas_parada_cambio: float = 0.0   # tickets con asunto Cambio de Referencia
+    horas_parada_otra: float = 0.0     # tickets con otro asunto
+    horas_mant_planificado: float = 0.0
     disponibilidad_pct: float
+    disponibilidad_mant_pct: Optional[float] = None   # sólo mantenimiento, sobre la demanda
 
 
 class PeriodoOut(BaseModel):
@@ -97,11 +103,13 @@ class MaquinaEficienciaOut(BaseModel):
     maquina_id: int
     maquina_nombre: Optional[str] = None
     dias_trabajados: int
-    horas_operativas: float        # L-V 24h + Sáb 8h + Dom 8h-si-trabajó (sin paradas)
-    capacidad_hora: int
+    horas_operativas: float        # horas planificadas (turnos)
+    horas_marcha: Optional[float] = None   # planificadas − paradas: base del Rendimiento
+    capacidad_hora: int            # la que usa el OEE (nominal o, si falta, la estándar)
+    capacidad_nominal: Optional[bool] = None   # False = sin nominal cargada, usa la estándar
     produccion_real: int           # produccion + clase_b + desecho
-    produccion_teorica: float      # capacidad_hora × horas_operativas
-    eficiencia_pct: float
+    produccion_teorica: float      # capacidad_hora × horas de marcha
+    eficiencia_pct: float          # Rendimiento = real / teórica en marcha
 
 
 class EquipmentEfficiencyOut(BaseModel):
@@ -136,9 +144,11 @@ class MaquinaOEEOut(BaseModel):
     maquina_id: int
     maquina_nombre: Optional[str] = None
     disponibilidad_pct: float
-    rendimiento_pct: float
-    calidad_pct: float
-    oee_pct: float
+    rendimiento_pct: Optional[float] = None   # None si no hubo tiempo de marcha
+    calidad_pct: Optional[float] = None       # None si no hubo producción
+    oee_pct: float                            # buenas / teórica planificada
+    utilizacion_pct: Optional[float] = None
+    teep_pct: Optional[float] = None
 
 
 class EquipmentOEEOut(BaseModel):
@@ -146,6 +156,8 @@ class EquipmentOEEOut(BaseModel):
     disponibilidad_pct: float
     rendimiento_pct: float
     calidad_pct: float
+    utilizacion_pct: Optional[float] = None
+    teep_pct: Optional[float] = None
     maquinas_evaluadas: int
     periodo: PeriodoOut
     por_maquina: List[MaquinaOEEOut]

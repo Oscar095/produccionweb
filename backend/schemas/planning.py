@@ -1,6 +1,6 @@
-from datetime import datetime
-from typing import List, Optional
-from pydantic import BaseModel
+from datetime import date, datetime
+from typing import Dict, List, Optional
+from pydantic import BaseModel, Field
 
 
 class AsignacionCreate(BaseModel):
@@ -153,3 +153,33 @@ class CerrarMasivoOut(BaseModel):
     ok: bool
     enviados: int
     respuesta: dict
+
+
+# ── Programación de turnos (base de tiempo del OEE) ─────────
+
+class TurnoProgramadoIn(BaseModel):
+    maquina_id: int
+    fecha: date                      # día productivo (06:00 → 06:00)
+    turno: int = Field(ge=1, le=3)   # 1: 06-14 · 2: 14-22 · 3: 22-06
+
+
+class SemanaTurnosIn(BaseModel):
+    semana_inicio: date              # cualquier día de la semana; se normaliza al lunes
+    turnos: List[TurnoProgramadoIn]
+
+
+class MaquinaTurnosOut(BaseModel):
+    maquina_id: int
+    maquina_nombre: str
+    centro: Optional[str] = None
+    capacidad_hora: int
+    programados: Dict[str, List[int]]     # fecha ISO → turnos programados
+    con_registro: Dict[str, List[int]]    # fecha ISO → turnos con producción reportada
+
+
+class SemanaTurnosOut(BaseModel):
+    semana_inicio: date
+    dias: List[date]
+    programada: bool                      # False → el OEE deduce los turnos de la producción
+    total_turnos: int
+    maquinas: List[MaquinaTurnosOut]

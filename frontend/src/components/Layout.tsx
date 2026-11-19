@@ -4,7 +4,7 @@ import { useAuthStore } from '../store/auth'
 import {
   LayoutDashboard, GitBranch,
   Wrench, FileText, LogOut, Users, PackageSearch,
-  Menu, X, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Settings, Bot, BarChart3,
+  Menu, X, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Settings, Bot, BarChart3, CalendarClock,
 } from 'lucide-react'
 import PlanningLogo from './PlanningLogo'
 
@@ -14,6 +14,7 @@ const NAV = [
   { to: '/orders',         label: 'Registros de Producción', Icon: PackageSearch,   modulo: 'ordenes' },
   { to: '/maintenance',    label: 'Mantenimiento',           Icon: Wrench,          modulo: 'mantenimiento' },
   { to: '/planning',       label: 'Planeación',              Icon: PlanningLogo,    modulo: 'planeacion' },
+  { to: '/turnos',         label: 'Programación de turnos',  Icon: CalendarClock,   modulo: 'planeacion' },
   { to: '/reports',        label: 'Reportes',                Icon: FileText,        modulo: 'reportes' },
   { to: '/indicadores',    label: 'Indicadores',             Icon: BarChart3,       modulo: 'indicadores' },
   { to: '/chat',           label: 'Koski IA',                Icon: Bot,             modulo: 'koski_ia' },

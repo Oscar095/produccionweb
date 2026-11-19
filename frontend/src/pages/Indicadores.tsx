@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { Link } from 'react-router-dom'
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
   ReferenceLine,
@@ -7,23 +8,25 @@ import {
 import {
   BarChart3, Target, Gauge, Zap, ShieldCheck, TrendingUp, Layers, Table2,
   Loader2, AlertCircle, CheckCircle2, Clock, PackageCheck, Activity,
-  LayoutDashboard, Grid3x3, type LucideIcon,
+  LayoutDashboard, Grid3x3, Factory, type LucideIcon,
 } from 'lucide-react'
 import {
   fetchIndicador, fetchOpsTasaServicio,
   type KpiKey, type IndicadorData, type MaquinaValor, type OpTasaServicio, type EstadoOp,
+  type DesgloseDisponibilidad, type CausaDisponibilidadKey,
 } from '../api/indicadores'
 import { fetchHeatmap, fetchRanking, fetchTendencia, type FiltroAnalitica } from '../api/analitica'
 import { getMaquinas, getRutasSiesa } from '../api/config'
 import CapacidadesPanel from '../components/CapacidadesPanel'
 import ResumenPanel from '../components/analitica/ResumenPanel'
+import ProduccionPanel from '../components/analitica/ProduccionPanel'
 import ChartCard, { EstadoVacio } from '../components/analitica/ChartCard'
 import TendenciaChart, { TablaTendencia } from '../components/analitica/TendenciaChart'
 import HeatmapMaquinas from '../components/analitica/HeatmapMaquinas'
 import { TopCriticas, TopMejores } from '../components/analitica/RankingPanel'
 import { colorPorValor } from '../components/analitica/viz'
 
-type TabKey = KpiKey | 'capacidad' | 'resumen'
+type TabKey = KpiKey | 'capacidad' | 'resumen' | 'produccion'
 
 type TabDef = {
   key: TabKey
@@ -42,11 +45,18 @@ const TABS: TabDef[] = [
     description: 'Vista ejecutiva: tendencias, acumulados, participación y focos de acción',
   },
   {
+    key: 'produccion',
+    label: 'Producción',
+    Icon: Factory,
+    accent: 'text-blue-600 bg-blue-100',
+    description: 'Producción diaria por turno, acumulados, por proceso, por máquina, por operario y por líder',
+  },
+  {
     key: 'oee',
     label: 'OEE',
     Icon: Activity,
     accent: 'text-indigo-600 bg-indigo-100',
-    description: 'Disponibilidad × Rendimiento × Calidad — eficiencia global del equipo',
+    description: 'Disponibilidad × Rendimiento × Calidad = unidades buenas ÷ (capacidad × tiempo planificado)',
   },
   {
     key: 'tasa_servicio',
@@ -60,14 +70,14 @@ const TABS: TabDef[] = [
     label: 'Disponibilidad',
     Icon: Gauge,
     accent: 'text-teal-600 bg-teal-100',
-    description: 'Horas operativas (L-V) descontando paradas de mantenimiento',
+    description: 'Tiempo planificado por turnos menos las paradas: mantenimiento, cambios de referencia y turnos programados sin reporte',
   },
   {
     key: 'eficiencia',
-    label: 'Eficiencia',
+    label: 'Rendimiento',
     Icon: Zap,
     accent: 'text-orange-600 bg-orange-100',
-    description: 'Producción real vs. capacidad nominal × horas operativas',
+    description: 'Producción real vs. capacidad × tiempo de marcha (planificado − paradas)',
   },
   {
     key: 'calidad',
@@ -106,23 +116,39 @@ type ColDef = {
   align?: 'right' | 'left'
 }
 
-function getColumns(kpi: KpiKey): ColDef[] {
+function getColumns(kpi: KpiKey, hayOtras = false): ColDef[] {
   if (kpi === 'oee') return [
     { key: 'disp', label: 'Disponibilidad', render: m => m.disponibilidad_pct != null ? `${m.disponibilidad_pct.toFixed(1)}%` : '—', align: 'right' },
     { key: 'rend', label: 'Rendimiento', render: m => m.rendimiento_pct != null ? `${m.rendimiento_pct.toFixed(1)}%` : '—', align: 'right' },
     { key: 'cal', label: 'Calidad', render: m => m.calidad_pct != null ? `${m.calidad_pct.toFixed(1)}%` : '—', align: 'right' },
+    { key: 'util', label: 'Utilización', render: m => m.utilizacion_pct != null ? `${m.utilizacion_pct.toFixed(1)}%` : '—', align: 'right' },
   ]
   if (kpi === 'disponibilidad') return [
-    { key: 'dias', label: 'Días', render: m => m.dias_trabajados ?? '—', align: 'right' },
-    { key: 'hrs_disp', label: 'Hrs hábiles', render: m => m.horas_disponibles?.toFixed(1) ?? '—', align: 'right' },
-    { key: 'hrs_parada', label: 'Hrs parada', render: m => m.horas_parada?.toFixed(1) ?? '—', align: 'right' },
+    { key: 'dias', label: 'Días con prod.', render: m => m.dias_trabajados ?? '—', align: 'right' },
+    { key: 'hrs_disp', label: 'Hrs planificadas', render: m => m.horas_disponibles?.toFixed(1) ?? '—', align: 'right' },
+    { key: 'hrs_mant', label: 'Mantenimiento (h)', render: m => m.horas_parada_mant?.toFixed(1) ?? '—', align: 'right' },
+    { key: 'hrs_cambio', label: 'Cambio ref. (h)', render: m => m.horas_parada_cambio?.toFixed(1) ?? '—', align: 'right' },
+    { key: 'hrs_sin_rep', label: 'Sin reporte (h)', render: m => m.horas_sin_reporte?.toFixed(1) ?? '—', align: 'right' },
+    ...(hayOtras ? [{
+      key: 'hrs_otra', label: 'Otras (h)', align: 'right' as const,
+      render: (m: MaquinaValor) => m.horas_parada_otra?.toFixed(1) ?? '—',
+    }] : []),
+    {
+      key: 'disp_mant', label: 'Disp. mantenimiento', align: 'right',
+      render: m => m.disponibilidad_mant_pct != null ? `${m.disponibilidad_mant_pct.toFixed(1)}%` : '—',
+    },
   ]
   if (kpi === 'eficiencia') return [
     { key: 'dias', label: 'Días', render: m => m.dias_trabajados ?? '—', align: 'right' },
-    { key: 'cap', label: 'Cap/hora', render: m => m.capacidad_hora ?? '—', align: 'right' },
-    { key: 'hrs_op', label: 'Hrs operativas', render: m => m.horas_operativas?.toFixed(1) ?? '—', align: 'right' },
+    {
+      key: 'cap', label: 'Cap. OEE/hora', align: 'right',
+      render: m => m.capacidad_hora == null ? '—'
+        : `${m.capacidad_hora.toLocaleString()}${m.capacidad_nominal === false ? ' (estándar)' : ''}`,
+    },
+    { key: 'hrs_op', label: 'Hrs planificadas', render: m => m.horas_operativas?.toFixed(1) ?? '—', align: 'right' },
+    { key: 'hrs_marcha', label: 'Hrs marcha', render: m => m.horas_marcha?.toFixed(1) ?? '—', align: 'right' },
     { key: 'prod_real', label: 'Prod. real', render: m => m.produccion_real?.toLocaleString() ?? '—', align: 'right' },
-    { key: 'prod_teo', label: 'Prod. teórica', render: m => m.produccion_teorica?.toFixed(0) ?? '—', align: 'right' },
+    { key: 'prod_teo', label: 'Prod. teórica (marcha)', render: m => m.produccion_teorica?.toFixed(0) ?? '—', align: 'right' },
   ]
   if (kpi === 'calidad') return [
     { key: 'buena', label: 'Buena (und)', render: m => m.produccion_buena?.toLocaleString() ?? '—', align: 'right' },
@@ -145,7 +171,7 @@ export default function Indicadores() {
   const [ytd, setYtd] = useState(false)
   const [opsFiltro, setOpsFiltro] = useState<EstadoOp | 'Todas'>('Todas')
 
-  const isKpiTab = activeTab !== 'capacidad' && activeTab !== 'resumen'
+  const isKpiTab = activeTab !== 'capacidad' && activeTab !== 'resumen' && activeTab !== 'produccion'
   const conFiltros = activeTab !== 'capacidad'
 
   const filtro: FiltroAnalitica = useMemo(
@@ -211,7 +237,8 @@ export default function Indicadores() {
     return Number((data.valor_periodo - data.meta).toFixed(1))
   }, [data])
 
-  const extraCols = isKpiTab ? getColumns(activeTab as KpiKey) : []
+  const hayOtras = !!data?.por_maquina.some(m => (m.horas_parada_otra ?? 0) > 0)
+  const extraCols = isKpiTab ? getColumns(activeTab as KpiKey, hayOtras) : []
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -226,7 +253,7 @@ export default function Indicadores() {
               </div>
               <h1 className="text-3xl font-bold text-white">Indicadores de Planta</h1>
               <p className="text-blue-200 text-sm mt-1">
-                OEE, Tasa de Servicio, Disponibilidad, Eficiencia, Calidad y Capacidad — vista mensual, acumulada y por máquina
+                OEE, Tasa de Servicio, Disponibilidad, Rendimiento, Calidad y Capacidad — vista mensual, acumulada y por máquina
               </p>
             </div>
             {conFiltros && (
@@ -315,6 +342,9 @@ export default function Indicadores() {
         {/* Panel Resumen ejecutivo */}
         {activeTab === 'resumen' && <ResumenPanel filtro={filtro} />}
 
+        {/* Panel Producción */}
+        {activeTab === 'produccion' && <ProduccionPanel filtro={filtro} />}
+
         {/* Panel Capacidad */}
         {activeTab === 'capacidad' && <CapacidadesPanel cursorInicial={new Date()} />}
 
@@ -354,6 +384,22 @@ export default function Indicadores() {
                 </p>
               )}
               <p className="text-xs text-slate-500 mt-1">{tab.description}</p>
+              {!isLoading && data?.utilizacion != null && (
+                <p className="text-xs text-slate-600 mt-1" title="Utilización: tiempo planificado vs. plantilla estándar (L-V 3 turnos + sábado 1). TEEP = OEE × Utilización.">
+                  Utilización <strong>{data.utilizacion.toFixed(1)}%</strong> · TEEP <strong>{data.teep?.toFixed(1)}%</strong>
+                </p>
+              )}
+              {!isLoading && data?.semanas_periodo != null && data.semanas_periodo > 0 && (
+                data.semanas_programadas === data.semanas_periodo ? (
+                  <p className="text-xs text-emerald-700 mt-1">Tiempo planificado: programación de turnos de Planeación.</p>
+                ) : (
+                  <p className="text-xs text-amber-700 mt-1">
+                    {data.semanas_periodo - (data.semanas_programadas ?? 0)} de {data.semanas_periodo} semana(s) sin programar:
+                    turnos deducidos de la producción y los tickets.{' '}
+                    <Link to="/turnos" className="underline font-medium">Programar turnos</Link>
+                  </p>
+                )
+              )}
             </div>
             {isLoading ? (
               <div className="text-right space-y-1">
@@ -377,6 +423,11 @@ export default function Indicadores() {
           </div>
         </div>
 
+        {/* Sección 1b: Disponibilidad por causa (sólo Disponibilidad) */}
+        {activeTab === 'disponibilidad' && !isLoading && data?.desglose && (
+          <DesgloseDisponibilidadPanel desglose={data.desglose} disponibilidad={data.valor_periodo} />
+        )}
+
         {/* Sección 2: Por semana / Por mes (YTD) */}
         <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
           <div className="flex items-center gap-2 mb-4">
@@ -398,7 +449,7 @@ export default function Indicadores() {
             <ResponsiveContainer width="100%" height={300}>
               <BarChart data={data.por_semana} margin={{ left: 0, right: 10 }}>
                 <XAxis dataKey="semana_label" tick={{ fontSize: 11, fill: '#64748b' }} />
-                <YAxis tickFormatter={v => `${v}%`} tick={{ fontSize: 11, fill: '#64748b' }} domain={[0, 100]} />
+                <YAxis tickFormatter={v => `${v}%`} tick={{ fontSize: 11, fill: '#64748b' }} domain={[0, (max: number) => Math.max(100, Math.ceil(max / 10) * 10)]} />
                 <Tooltip
                   formatter={(val: unknown) => [`${(val as number).toFixed(1)}%`, tab.label]}
                   contentStyle={{
@@ -461,7 +512,7 @@ export default function Indicadores() {
                 layout="vertical"
                 margin={{ left: 30, right: 30, top: 8, bottom: 8 }}
               >
-                <XAxis type="number" domain={[0, 100]} tickFormatter={v => `${v}%`} tick={{ fontSize: 11, fill: '#64748b' }} />
+                <XAxis type="number" domain={[0, (max: number) => Math.max(100, Math.ceil(max / 10) * 10)]} tickFormatter={v => `${v}%`} tick={{ fontSize: 11, fill: '#64748b' }} />
                 <YAxis
                   type="category"
                   dataKey="maquina_nombre"
@@ -624,6 +675,161 @@ export default function Indicadores() {
           <OpsListado ops={opsData} isLoading={opsLoading} filtro={opsFiltro} setFiltro={setOpsFiltro} />
         )}
         </>}
+      </div>
+    </div>
+  )
+}
+
+// ── Disponibilidad por causa ────────────────────────────────
+
+// Orden fijo de la paleta categórica validada (azul, naranja, aqua, amarillo,
+// magenta): el color sigue a la causa, nunca a su posición ni a su tamaño.
+const CAUSA_COLOR: Record<'disponible' | CausaDisponibilidadKey, string> = {
+  disponible: '#2a78d6',
+  mantenimiento: '#eb6834',
+  cambio_referencia: '#1baf7a',
+  sin_reporte: '#eda100',
+  otra: '#e87ba4',
+}
+// Tinta del rótulo dentro del relleno: blanca, salvo negra sobre el amarillo
+const CAUSA_TINTA: Partial<Record<'disponible' | CausaDisponibilidadKey, string>> = { sin_reporte: '#0b0b0b' }
+
+const CAUSA_AYUDA: Record<CausaDisponibilidadKey, string> = {
+  mantenimiento: 'Tickets con asunto Mantenimiento (correctivo)',
+  cambio_referencia: 'Tickets con asunto Cambio de Referencia',
+  sin_reporte: 'Turnos programados que cerraron sin producción ni ticket: personal, material o falta de registro',
+  otra: 'Tickets con otro asunto',
+}
+
+type Segmento = { key: 'disponible' | CausaDisponibilidadKey; label: string; horas: number; puntos: number; ayuda: string }
+
+function DesgloseDisponibilidadPanel({ desglose, disponibilidad }: { desglose: DesgloseDisponibilidad; disponibilidad: number }) {
+  const [activo, setActivo] = useState<Segmento['key'] | null>(null)
+
+  const segmentos: Segmento[] = [
+    {
+      key: 'disponible', label: 'En marcha (Disponibilidad)',
+      horas: Math.max(0, desglose.horas_planificadas - desglose.horas_parada),
+      puntos: disponibilidad, ayuda: 'Horas planificadas en que la máquina no estuvo parada',
+    },
+    ...desglose.causas.map(c => ({ key: c.causa, label: c.label, horas: c.horas, puntos: c.puntos, ayuda: CAUSA_AYUDA[c.causa] })),
+  ]
+  const visibles = segmentos.filter(s => s.puntos > 0)
+  const mant = desglose.causas.find(c => c.causa === 'mantenimiento')
+  const dm = desglose.disponibilidad_mant
+  const metaMant = desglose.meta_mant
+  const dmColor = dm == null ? '#94a3b8' : colorForValue(dm, metaMant)
+
+  return (
+    <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
+      <div className="flex items-center gap-2 mb-4">
+        <Gauge size={15} className="text-slate-400" />
+        <span className="text-sm font-semibold text-slate-600 uppercase tracking-wide">
+          ¿Dónde se pierde la Disponibilidad?
+        </span>
+        <span className="ml-auto text-xs text-slate-400">
+          {desglose.horas_planificadas.toFixed(1)} h planificadas = 100%
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Barra 100 % + leyenda con horas y puntos */}
+        <div className="lg:col-span-2">
+          <div className="flex h-9 w-full gap-[2px] bg-white" role="img"
+               aria-label={visibles.map(s => `${s.label} ${s.puntos.toFixed(1)}%`).join(', ')}>
+            {visibles.map((s, i) => (
+              <div
+                key={s.key}
+                title={`${s.label}: ${s.horas.toFixed(1)} h · ${s.puntos.toFixed(1)}%`}
+                onMouseEnter={() => setActivo(s.key)}
+                onMouseLeave={() => setActivo(null)}
+                className="flex items-center justify-center min-w-[3px] transition-opacity"
+                style={{
+                  flexGrow: s.puntos, flexBasis: 0,
+                  backgroundColor: CAUSA_COLOR[s.key],
+                  opacity: activo && activo !== s.key ? 0.35 : 1,
+                  borderTopLeftRadius: i === 0 ? 4 : 0, borderBottomLeftRadius: i === 0 ? 4 : 0,
+                  borderTopRightRadius: i === visibles.length - 1 ? 4 : 0,
+                  borderBottomRightRadius: i === visibles.length - 1 ? 4 : 0,
+                }}
+              >
+                {s.puntos >= 7 && (
+                  <span className="text-xs font-semibold tabular-nums" style={{ color: CAUSA_TINTA[s.key] ?? '#ffffff' }}>
+                    {s.puntos.toFixed(1)}%
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <table className="w-full text-sm mt-4">
+            <thead>
+              <tr className="border-b border-slate-100 text-xs text-slate-500 uppercase tracking-wide">
+                <th className="text-left font-semibold py-1.5">Causa</th>
+                <th className="text-right font-semibold py-1.5">Horas</th>
+                <th className="text-right font-semibold py-1.5">Puntos de Disponibilidad</th>
+              </tr>
+            </thead>
+            <tbody>
+              {segmentos.map(s => (
+                <tr
+                  key={s.key}
+                  onMouseEnter={() => setActivo(s.key)}
+                  onMouseLeave={() => setActivo(null)}
+                  className={`border-b border-slate-50 transition-colors ${activo === s.key ? 'bg-slate-50' : ''}`}
+                >
+                  <td className="py-2 text-slate-700">
+                    <div className="flex items-center gap-2">
+                      <span className="w-3 h-3 rounded-sm flex-shrink-0" style={{ backgroundColor: CAUSA_COLOR[s.key] }} />
+                      <span className={s.key === 'disponible' ? 'font-semibold' : ''}>{s.label}</span>
+                    </div>
+                    <p className="text-xs text-slate-400 ml-5">{s.ayuda}</p>
+                  </td>
+                  <td className="py-2 text-right tabular-nums text-slate-600">{s.horas.toFixed(1)}</td>
+                  <td className={`py-2 text-right tabular-nums ${s.key === 'disponible' ? 'font-semibold text-slate-800' : 'text-slate-600'}`}>
+                    {s.key === 'disponible' ? `${s.puntos.toFixed(1)}%` : s.puntos > 0 ? `−${s.puntos.toFixed(1)} pts` : '0 pts'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="text-xs text-slate-400 mt-2">
+            Disponibilidad = 100% − puntos perdidos por cada causa (puede diferir 0.1 por redondeo).
+            Con varias máquinas, los puntos se ponderan por capacidad, igual que la Disponibilidad.
+          </p>
+        </div>
+
+        {/* Disponibilidad de mantenimiento */}
+        <div className="rounded-xl border border-slate-100 bg-slate-50/60 p-4 flex flex-col">
+          <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">Disponibilidad de mantenimiento</p>
+          <div className="flex items-end gap-3 mt-1">
+            <p className="text-4xl font-bold text-slate-800 leading-tight tabular-nums">
+              {dm != null ? `${dm.toFixed(1)}%` : '—'}
+            </p>
+            {dm != null && metaMant != null && (
+              <span
+                className="mb-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium"
+                style={{ backgroundColor: `${dmColor}20`, color: dmColor }}
+              >
+                {dm >= metaMant ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
+                Meta {metaMant.toFixed(1)}%
+              </span>
+            )}
+          </div>
+          {dm != null ? (
+            <p className="text-xs text-slate-600 mt-2 tabular-nums">
+              ({desglose.horas_demanda.toFixed(1)} h − {(mant?.horas ?? 0).toFixed(1)} h de mantenimiento) ÷ {desglose.horas_demanda.toFixed(1)} h con demanda
+            </p>
+          ) : (
+            <p className="text-xs text-slate-600 mt-2">La máquina no tuvo horas con demanda en el período.</p>
+          )}
+          <p className="text-xs text-slate-400 mt-3 leading-relaxed">
+            Sólo cuenta los tickets de mantenimiento correctivo. Horas con demanda = planificadas − sin reporte:
+            los turnos en que la máquina produjo o tuvo un ticket. Un turno sin personal ni ticket no se le cobra
+            a mantenimiento, pero tampoco lo mejora — una máquina quieta no se daña.
+          </p>
+          <p className="text-xs text-slate-400 mt-2">La meta se ajusta en Configuración → Metas.</p>
+        </div>
       </div>
     </div>
   )

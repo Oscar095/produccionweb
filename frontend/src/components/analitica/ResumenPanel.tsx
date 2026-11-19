@@ -185,21 +185,30 @@ export default function ResumenPanel({ filtro }: { filtro: FiltroAnalitica }) {
             <ChartCard
               titulo="Volúmenes del período"
               Icon={Boxes}
-              meta={`${vol.n_maquinas} máquinas · ${vol.n_registros} registros · ${vol.dias_con_registro} días-máquina`}
-              nota="Todo se cuenta en unidades: el desecho se suma tal como lo reportan las operarias, sin conversión desde Kg. Calidad y Eficiencia comparten la misma convención."
+              meta={`${vol.n_maquinas} máquinas con capacidad · ${vol.n_registros} registros · ${vol.dias_con_registro} días-máquina con producción`}
+              nota="Buenas, clase B, desecho, teórica y horas son de las máquinas con capacidad configurada (el universo del OEE): Buenas ÷ Teórica = OEE. Todo en unidades: el desecho se suma tal como se reporta. Utilización = horas planificadas ÷ plantilla (L-V 3 turnos + sábado 1); TEEP = OEE × Utilización."
             >
-              <div className="grid gap-3 grid-cols-2 md:grid-cols-4 xl:grid-cols-7">
+              <div className="grid gap-3 grid-cols-2 md:grid-cols-4 xl:grid-cols-6">
                 <Tile label="Buenas" valor={fmtNum(vol.produccion_buena)} sub="und" />
                 <Tile label="Clase B" valor={fmtNum(vol.clase_b)} sub="und" />
                 <Tile label="Desecho" valor={fmtNum(vol.desecho_raw)} sub="und" />
                 <Tile label="Teórica" valor={fmtNum(vol.produccion_teorica)} sub="und capacidad" />
-                <Tile label="Hrs operativas" valor={fmtHoras(vol.horas_operativas)} />
-                <Tile label="Hrs parada" valor={fmtHoras(vol.horas_parada)} />
+                <Tile
+                  label="Producción planta"
+                  valor={fmtNum(vol.produccion_total_planta ?? vol.produccion_total)}
+                  sub={`${vol.n_maquinas_planta ?? vol.n_maquinas} máquinas, incl. sin capacidad`}
+                />
                 <Tile
                   label="OPs comprometidas"
                   valor={fmtNum(vol.ops_comprometidas)}
                   sub={`${fmtNum(vol.ops_atrasadas)} con atraso`}
                 />
+                <Tile label="Hrs planificadas" valor={fmtHoras(vol.horas_operativas)} sub="turnos" />
+                <Tile label="Hrs parada" valor={fmtHoras(vol.horas_parada)} sub={vol.horas_sin_reporte ? `${fmtHoras(vol.horas_sin_reporte)} sin reporte` : undefined} />
+                <Tile label="Hrs marcha" valor={fmtHoras(vol.horas_marcha ?? 0)} sub="base del Rendimiento" />
+                <Tile label="Mant. planificado" valor={fmtHoras(vol.horas_mant_planificado ?? 0)} sub="fuera del OEE" />
+                <Tile label="Utilización" valor={`${(vol.utilizacion_pct ?? 0).toFixed(1)}%`} sub={`de ${fmtHoras(vol.horas_plantilla ?? 0)} de plantilla`} />
+                <Tile label="TEEP" valor={`${(vol.teep_pct ?? 0).toFixed(1)}%`} sub="OEE × Utilización" />
               </div>
             </ChartCard>
           )}
@@ -289,10 +298,11 @@ export default function ResumenPanel({ filtro }: { filtro: FiltroAnalitica }) {
         refrescando={perdidas.isFetching && !perdidas.isLoading}
         nota={
           <>
-            Convierte los porcentajes en unidades. <strong>Es la salida esperada según los tres
-            pilares</strong>, no el conteo directo del reporte de producción: Eficiencia no descuenta
-            paradas (ya las cobra Disponibilidad), así que los pasos intermedios son teóricos. El
-            observado real va al pie de la tabla.
+            Convierte los porcentajes en unidades y <strong>termina en las unidades buenas que
+            realmente salieron</strong>: Disponibilidad = capacidad × horas de parada, Rendimiento =
+            capacidad × horas de marcha − producción, Calidad = clase B + desecho. Una pérdida de
+            Rendimiento negativa significa que la máquina produjo por encima de su estándar en el
+            tiempo que figuraba en marcha (capacidad configurada baja o tickets más largos que la parada).
           </>
         }
         tabla={perdidas.data && <TablaCascada data={perdidas.data} />}
@@ -328,7 +338,7 @@ export default function ResumenPanel({ filtro }: { filtro: FiltroAnalitica }) {
             onChange={setDimParada}
           />
         }
-        nota="Calculado sobre dbo.solicitudes_mantenimiento — la misma fuente que descuenta el KPI de Disponibilidad, así que estas horas explican exactamente las que ese indicador resta."
+        nota="Tickets de mantenimiento dentro de los turnos planificados más los turnos programados sin reporte: explican exactamente las horas que resta la Disponibilidad. El mantenimiento preventivo y la lubricación no aparecen porque no son pérdida del OEE."
         tabla={paradas.data && (
           <TablaPareto items={paradas.data.items.map(i => ({ ...i, valor: i.horas }))} unidad="h" nombreValor="Horas" />
         )}

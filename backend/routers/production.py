@@ -161,11 +161,9 @@ def get_kpis(db: Session = Depends(get_db), _=Depends(get_current_user)):
 @router.get("/equipment-availability", response_model=EquipmentAvailabilityOut)
 def get_equipment_availability(db: Session = Depends(get_db), _=Depends(get_current_user)):
     """
-    Disponibilidad por máquina = (horas_operativas − horas_parada) / horas_operativas
-    Período: mes en curso (día 1 → hoy). La base son SOLO los días que cada máquina
-    trabajó según el reporte de producción (la misma base que Eficiencia): L-V 18/24h,
-    Sáb 8h, Dom 8h si trabajó. Las paradas de mantenimiento se acotan a esos días.
-    Cada máquina tiene su propia base de días — ya no es la misma para todas.
+    Disponibilidad por máquina = (horas planificadas − horas de parada) / horas planificadas.
+    Período: mes en curso (día 1 → hoy). Las horas planificadas son turnos
+    (programados por Planeación o deducidos de la producción); ver services/oee_base.py.
     """
     from services.indicadores_service import compute_disponibilidad
 
@@ -188,16 +186,14 @@ def get_equipment_availability(db: Session = Depends(get_db), _=Depends(get_curr
 @router.get("/equipment-efficiency", response_model=EquipmentEfficiencyOut)
 def get_equipment_efficiency(db: Session = Depends(get_db), _=Depends(get_current_user)):
     """
-    Eficiencia (Rendimiento) por máquina = producción real / producción teórica.
+    Rendimiento por máquina = producción real / producción teórica en marcha.
 
-        producción real     = SUM(produccion + clase_b + desecho)  (throughput total)
-        producción teórica  = capacidad_hora × horas_operativas
-        horas_operativas    = horas de los días que la máquina trabajó
-                              (L-V 18/24h, Sáb 8h, Dom 8h si trabajó)
+        producción real     = SUM(produccion + clase_b + desecho)
+        producción teórica  = capacidad_hora × horas de marcha
+        horas de marcha     = horas planificadas − horas de parada
 
-    La base son SOLO los días con registro de producción de cada máquina, así que
-    cada máquina tiene su propia base. Las paradas NO se descuentan aquí (ya afectan
-    a Disponibilidad dentro del OEE). Máquinas con calcula_capacidad=False se excluyen.
+    Se mide sobre el tiempo de marcha para que el OEE no cobre las paradas dos
+    veces. Máquinas con calcula_capacidad=False se excluyen.
     """
     from services.indicadores_service import compute_eficiencia
 
@@ -249,55 +245,28 @@ def get_equipment_quality(db: Session = Depends(get_db), _=Depends(get_current_u
 @router.get("/equipment-oee", response_model=EquipmentOEEOut)
 def get_equipment_oee(db: Session = Depends(get_db), _=Depends(get_current_user)):
     """
-    OEE (Overall Equipment Effectiveness) = Disponibilidad × Rendimiento × Calidad.
+    OEE (Overall Equipment Effectiveness) = Disponibilidad × Rendimiento × Calidad
+    = unidades buenas ÷ (capacidad × horas planificadas). Período: mes en curso.
 
-    Indicador compuesto que sintetiza los 3 pilares en uno solo. Período: mes
-    en curso. Reusa los handlers de /equipment-{availability,efficiency,quality}
-    para garantizar consistencia con esos endpoints; el OEE global es el
-    producto de los tres globales, y el OEE por máquina se calcula solo para
-    máquinas que aparecen en los 3 pilares.
+    Una sola carga de datos y la misma fórmula que /api/indicadores/oee y
+    /api/analitica (ver services/oee_base.py). Incluye Utilización y TEEP.
     """
-    disp = get_equipment_availability(db=db, _=None)
-    rend = get_equipment_efficiency(db=db, _=None)
-    cal  = get_equipment_quality(db=db, _=None)
+    from services.indicadores_service import compute_oee_completo, lista_oee
 
-    disp_map = {m.maquina_id: m for m in disp.por_maquina}
-    rend_map = {m.maquina_id: m for m in rend.por_maquina}
-    cal_map  = {m.maquina_id: m for m in cal.por_maquina}
-
-    maquina_ids = set(disp_map) & set(rend_map) & set(cal_map)
-
-    por_maquina: list[MaquinaOEEOut] = []
-    for mid in maquina_ids:
-        d = disp_map[mid].disponibilidad_pct
-        r = rend_map[mid].eficiencia_pct
-        c = cal_map[mid].calidad_pct
-        oee_pct = round((d / 100.0) * (r / 100.0) * (c / 100.0) * 100, 1)
-        por_maquina.append(MaquinaOEEOut(
-            maquina_id=mid,
-            maquina_nombre=disp_map[mid].maquina_nombre,
-            disponibilidad_pct=d,
-            rendimiento_pct=r,
-            calidad_pct=c,
-            oee_pct=oee_pct,
-        ))
-    por_maquina.sort(key=lambda x: x.oee_pct)
-
-    oee_global = round(
-        (disp.disponibilidad_pct / 100.0)
-        * (rend.eficiencia_pct / 100.0)
-        * (cal.calidad_pct / 100.0)
-        * 100,
-        1,
-    )
+    hoy = datetime.now()
+    primer_dia = datetime(hoy.year, hoy.month, 1)
+    total, por_maq, base = compute_oee_completo(db, primer_dia, hoy)
+    por_maquina = lista_oee(base, por_maq)
 
     return EquipmentOEEOut(
-        oee_pct=oee_global,
-        disponibilidad_pct=disp.disponibilidad_pct,
-        rendimiento_pct=rend.eficiencia_pct,
-        calidad_pct=cal.calidad_pct,
+        oee_pct=total.oee,
+        disponibilidad_pct=total.disponibilidad,
+        rendimiento_pct=total.eficiencia,
+        calidad_pct=total.calidad,
+        utilizacion_pct=total.utilizacion,
+        teep_pct=total.teep,
         maquinas_evaluadas=len(por_maquina),
-        periodo=disp.periodo,
+        periodo=PeriodoOut(inicio=primer_dia.date(), fin=hoy.date()),
         por_maquina=por_maquina,
     )
 

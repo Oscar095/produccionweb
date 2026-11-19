@@ -105,6 +105,11 @@ export default function Dashboard({ kiosk = false }: { kiosk?: boolean } = {}) {
                 <p className="text-xs font-semibold text-indigo-700 uppercase tracking-widest">OEE — Eficiencia Global del Equipo</p>
                 <p className="text-4xl font-bold text-slate-800 leading-tight mt-0.5">{oee.oee_pct}%</p>
                 <p className="text-xs text-slate-500 mt-0.5">{oee.maquinas_evaluadas} máquinas · mes en curso</p>
+                {oee.utilizacion_pct != null && (
+                  <p className="text-xs text-slate-500" title="Utilización: turnos planificados vs. plantilla (L-V 3 turnos + sábado 1). TEEP = OEE × Utilización.">
+                    Utilización {oee.utilizacion_pct}% · TEEP {oee.teep_pct}%
+                  </p>
+                )}
               </div>
             </div>
             <div className="flex items-center gap-4 flex-wrap">
@@ -146,9 +151,9 @@ export default function Dashboard({ kiosk = false }: { kiosk?: boolean } = {}) {
           />
           <KpiCard
             icon={<Zap size={22} className="text-orange-600" />}
-            label="Eficiencia Equipos"
+            label="Rendimiento Equipos"
             value={efic != null ? `${efic.eficiencia_pct}%` : '—'}
-            sub={efic != null ? `producción real vs. capacidad · mes en curso` : undefined}
+            sub={efic != null ? `producción vs. capacidad en tiempo de marcha · mes en curso` : undefined}
             accent="bg-orange-100"
             meta={metaValor('eficiencia')}
           />
