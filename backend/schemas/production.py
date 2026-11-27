@@ -58,6 +58,24 @@ class OpNumeroOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class OpsLiveEstadoOut(BaseModel):
+    """Estado de la sincronización de OPs en línea con Siesa."""
+    ok: Optional[bool] = None                 # última consulta a Siesa exitosa
+    error: Optional[str] = None
+    disparador: Optional[str] = None          # auto | manual | cierre | arranque
+    ultima_sync: Optional[datetime] = None    # UTC
+    ultima_sync_ok: Optional[datetime] = None
+    ultimo_cambio: Optional[datetime] = None  # versión: cambia cuando cambian las OPs
+    segundos_desde_sync_ok: Optional[int] = None
+    filas: Optional[int] = None
+    ops: Optional[int] = None
+    filas_siesa: Optional[int] = None
+    filas_sql: Optional[int] = None
+    cambios: Optional[int] = None
+    duracion_ms: Optional[int] = None
+    intervalo_seg: int
+
+
 class KPIProduccionOut(BaseModel):
     total_ordenes: int
     completadas: int

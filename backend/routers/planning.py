@@ -548,7 +548,7 @@ def get_timeline(
     db: Session = Depends(get_db),
     _=Depends(get_current_user),
 ):
-    """Proyección de entregas: parte de dbo.op_numeros (OPs activas con f851_fecha_terminacion)
+    """Proyección de entregas: parte de las OPs en línea (OPs activas con f851_fecha_terminacion)
     y superpone la asignación (máquina) cuando existe.
     Solo muestra el producto real (tipo_inv='1430K.ex') de cada OP; los otros 2 son componentes en proceso."""
     hoy = datetime.utcnow().date()
@@ -730,7 +730,17 @@ def cerrar_op(
             detail={"mensaje": "Siesa rechazó la solicitud", "respuesta": payload},
         )
 
-    return {"ok": True, "op_docto": op_docto, "respuesta": payload}
+    return {"ok": True, "op_docto": op_docto, "respuesta": payload, "sync": _sync_tras_cierre()}
+
+
+def _sync_tras_cierre() -> dict:
+    """Refresca las OPs en línea desde Siesa para que la OP cerrada desaparezca ya,
+    sin esperar al siguiente ciclo. Un fallo aquí no invalida el cierre."""
+    from services import ops_live
+    try:
+        return ops_live.sincronizar("cierre", esperar=True)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)}
 
 
 @router.post("/cerrar-ops-masivo", response_model=CerrarMasivoOut)
@@ -776,7 +786,9 @@ def cerrar_ops_masivo(
             detail={"mensaje": "Siesa rechazo la solicitud", "respuesta": respuesta},
         )
 
-    return CerrarMasivoOut(ok=True, enviados=len(body.op_doctos), respuesta=respuesta)
+    return CerrarMasivoOut(
+        ok=True, enviados=len(body.op_doctos), respuesta=respuesta, sync=_sync_tras_cierre(),
+    )
 
 
 @router.delete("/paradas/{parada_id}")

@@ -18,7 +18,9 @@ from schemas.production import (
     EquipmentEfficiencyOut, MaquinaEficienciaOut,
     EquipmentQualityOut, MaquinaCalidadOut,
     EquipmentOEEOut, MaquinaOEEOut,
+    OpsLiveEstadoOut,
 )
+from services import ops_live
 
 router = APIRouter(prefix="/api/production", tags=["production"])
 
@@ -79,6 +81,21 @@ def _registro_to_out(r: RegistroProduccion, db: Session) -> RegistroProduccionOu
         kg_lote=r.kg_lote,
         created_at=r.created_at,
     )
+
+
+# ── OPs en línea (Siesa) ────────────────────────────────────
+
+@router.get("/ops-live/estado", response_model=OpsLiveEstadoOut)
+def get_ops_live_estado(db: Session = Depends(get_db), _=Depends(get_current_user)):
+    """Cuándo se sincronizaron por última vez las OPs con Siesa y si hubo error."""
+    return ops_live.estado_actual(db)
+
+
+@router.post("/ops-live/sync", response_model=OpsLiveEstadoOut)
+def post_ops_live_sync(db: Session = Depends(get_db), _=Depends(get_current_user)):
+    """Fuerza una sincronización inmediata con Siesa (se ignora si hubo una hace < 5 s)."""
+    ops_live.sincronizar("manual", esperar=True, si_mas_viejo_que=5)
+    return ops_live.estado_actual(db)
 
 
 # ── órdenes ─────────────────────────────────────────────────

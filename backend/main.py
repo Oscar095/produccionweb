@@ -18,6 +18,9 @@ from models.planning import (
     Rol, RolPermiso, RutaSiesa, KanbanPrioridad, KanbanCheck, MetaKPI, OpCierre,
 )
 
+from models.production import OpNumero, OpsLiveEstado
+from services import ops_live
+
 from routers import auth, gantt, production, maintenance, planning, reports, roles, config, koski_ia, indicadores, analitica
 
 app = FastAPI(
@@ -36,6 +39,24 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class _ActividadOpsLive:
+    """
+    Middleware ASGI puro (no BaseHTTPMiddleware, para no tocar el SSE del chat):
+    marca actividad en cada request a /api para que la sincronización de OPs
+    en línea corra solo mientras alguien usa la app.
+    """
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").startswith("/api/"):
+            ops_live.marcar_actividad()
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_ActividadOpsLive)
 
 # Registrar routers
 app.include_router(auth.router)
@@ -78,9 +99,20 @@ def startup():
             KanbanCheck.__table__,
             MetaKPI.__table__,
             OpCierre.__table__,
+            OpNumero.__table__,        # planeacion.op_numeros_live (OPs en línea)
+            OpsLiveEstado.__table__,
         ],
         checkfirst=True,
     )
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(
+                "IF NOT EXISTS (SELECT 1 FROM planeacion.ops_live_estado WHERE id = 1) "
+                "INSERT INTO planeacion.ops_live_estado (id) VALUES (1)"
+            ))
+            conn.commit()
+    except Exception as e:
+        print(f"[startup] ERROR sembrando ops_live_estado: {e}")
 
     # Seed metas KPI por defecto (idempotente)
     try:
@@ -216,6 +248,28 @@ def startup():
                     print("[startup] seed permiso indicadores para Administrador OK")
     except Exception as e:
         print(f"[startup] ERROR sembrando permiso indicadores: {e}")
+
+
+_tareas_fondo: set = set()
+
+
+@app.on_event("startup")
+async def iniciar_ops_live():
+    """Arranca la sincronización de OPs en línea (API Siesa) en segundo plano."""
+    import asyncio
+    import logging
+    logging.getLogger("ops_live").setLevel(logging.INFO)
+    if not os.getenv("API_OPS_PRODUCCION"):
+        print("[startup] WARNING: API_OPS_PRODUCCION no está configurada — las OPs no se actualizarán (la tabla planeacion.op_numeros_live queda como está).")
+    tarea = asyncio.create_task(ops_live.bucle_sincronizacion())
+    _tareas_fondo.add(tarea)
+    tarea.add_done_callback(_tareas_fondo.discard)
+
+
+@app.on_event("shutdown")
+async def detener_ops_live():
+    for tarea in list(_tareas_fondo):
+        tarea.cancel()
 
 
 @app.get("/health", tags=["health"])

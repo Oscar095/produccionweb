@@ -2,7 +2,7 @@
 Modelos SQLAlchemy para tablas existentes de producción (dbo.*).
 Solo lectura — no se modifica el esquema existente de AppSheet.
 """
-from sqlalchemy import Column, Integer, BigInteger, String, Text, DateTime, Numeric, Boolean, ForeignKey
+from sqlalchemy import Column, Integer, BigInteger, String, Text, DateTime, Numeric, Boolean, ForeignKey, Unicode, UnicodeText
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -45,36 +45,74 @@ class Maquina(Base):
 
 class OpNumero(Base):
     """
-    Órdenes de producción.
+    Órdenes de producción EN LÍNEA (planeacion.op_numeros_live).
+
+    Misma forma que la antigua dbo.op_numeros, así que todos los consumidores
+    (planeación, gantt, indicadores, Koski IA...) funcionan igual.
+    services/ops_live.py la reconstruye cada minuto desde la API Siesa
+    (Connekta, API_OPS_PRODUCCION) —ya no se lee dbo.op_numeros— y también
+    justo después de cerrar OPs desde la app. Las OPs que dejan de salir en la
+    API quedan como historial (fuente='historial', estados=3).
+
     El campo 'docto' es el número de OP visible al usuario.
     'cant_consumida' vs 'cantidad' determina el estado:
       0              → Pendiente
       0 < x < cant  → En proceso
       x >= cant      → Completado
     """
-    __tablename__ = "op_numeros"
-    __table_args__ = {"schema": "dbo"}
+    __tablename__ = "op_numeros_live"
+    __table_args__ = {"schema": "planeacion"}
 
-    Id            = Column(Integer, primary_key=True)
-    created_at    = Column(DateTime)
-    id_item       = Column(Integer, nullable=False)
-    item          = Column(Text, nullable=False)
-    marca         = Column(Text)
-    docto         = Column(Integer, nullable=False)   # número de OP
-    tipo_inv      = Column(String(50))
-    ext1          = Column(Text)                       # referencia/color
-    ext2          = Column(Text)                       # máquina sugerida
+    # Renglones heredados de dbo.op_numeros conservan su Id original; los nuevos
+    # usan 1_000_000_000 + docto*100 + n. Se mantiene por (docto, tipo_inv, ítem).
+    Id            = Column(Integer, primary_key=True, autoincrement=False)
+    created_at    = Column(DateTime)                   # fecha del documento de la OP en Siesa
+    id_item       = Column(Integer)
+    item          = Column(UnicodeText, nullable=False)
+    marca         = Column(UnicodeText)
+    docto         = Column(Integer, nullable=False, index=True)   # número de OP
+    tipo_inv      = Column(Unicode(50))
+    ext1          = Column(Unicode(100))               # referencia/color
+    ext2          = Column(Unicode(100))               # máquina sugerida
     bodega        = Column(Integer)
-    und_medida    = Column(Text)
-    lote          = Column(String(50))
+    und_medida    = Column(Unicode(50))
+    lote          = Column(Unicode(50))
     cantidad      = Column(Integer)                    # qty pedida
-    cod_barras    = Column(String(50))
+    cod_barras    = Column(Unicode(50))
     cant_consumida = Column(Integer)                   # qty producida hasta ahora
     f851_fecha_terminacion = Column(DateTime)          # fecha comprometida de entrega
-    estados       = Column(Integer)                    # 1=activa, 3=cerrada/cumplida
-    ruta_op       = Column(Text)                       # ruta de producción asociada
+    estados       = Column(Integer, index=True)        # 1=activa, 3=cerrada/cumplida
+    ruta_op       = Column(UnicodeText)                # ruta de producción asociada
+
+    # ── Campos extra que solo aporta la API de Siesa ──
+    estado_siesa   = Column(Unicode(30))               # Aprobado | Comprometido | Cumplido | Cerrado
+    fecha_cumplida = Column(DateTime)
+    pedidos        = Column(UnicodeText)               # pedidos relacionados
+    clientes       = Column(UnicodeText)
+    fuente         = Column(Unicode(12))               # siesa | historial (ya no sale en la API)
+    ruta_inferida  = Column(Boolean, nullable=False, default=False)  # obsoleto: la ruta ya viene de Siesa
 
     # No relationship to Asignacion — se consulta via Asignacion.op_docto == docto
+
+
+class OpsLiveEstado(Base):
+    """Estado de la sincronización de OPs en línea (una sola fila, id=1)."""
+    __tablename__ = "ops_live_estado"
+    __table_args__ = {"schema": "planeacion"}
+
+    id             = Column(Integer, primary_key=True, autoincrement=False)
+    ultima_sync    = Column(DateTime)       # UTC — último intento terminado
+    ultima_sync_ok = Column(DateTime)       # UTC — último intento con respuesta válida de Siesa
+    ultimo_cambio  = Column(DateTime)       # UTC — última vez que cambió la tabla (versión para el frontend)
+    ok             = Column(Boolean)
+    error          = Column(Unicode(1000))
+    disparador     = Column(Unicode(20))    # auto | manual | cierre | arranque
+    filas          = Column(Integer)
+    ops            = Column(Integer)
+    filas_siesa    = Column(Integer)
+    filas_sql      = Column(Integer)
+    cambios        = Column(Integer)
+    duracion_ms    = Column(Integer)
 
 
 class RegistroProduccion(Base):

@@ -42,7 +42,7 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
 - **Auth:** `backend/auth.py` — JWT (HS256, 8h expiry), bcrypt password hashing, `get_current_user` dependency, `require_roles()` factory. JWT `SECRET_KEY` must be changed in production.
 - **Models:**
   - `backend/models/planning.py` — writable tables (`planeacion.*`): `Usuario`, `Rol`, `RolPermiso`, `Asignacion`, `ParadaProgramada`, `ResumenSemanal`, `RutaSiesa`, `KanbanPrioridad`.
-  - `backend/models/production.py` — read-only `dbo.*`: `CentroCostos`, `Maquina`, `OpNumero`, `RegistroProduccion`, `PersonalPlanta`.
+  - `backend/models/production.py` — read-only `dbo.*`: `CentroCostos`, `Maquina`, `RegistroProduccion`, `PersonalPlanta`. **`OpNumero` is NOT `dbo.op_numeros`** (the app no longer reads that table): it maps `planeacion.op_numeros_live` (same columns as the old dbo table + `estado_siesa`, `fecha_cumplida`, `pedidos`, `clientes`, `fuente` = `siesa`|`historial`, `ruta_inferida` obsolete), built only from the Siesa API by `services/ops_live.py`. `OpsLiveEstado` holds the sync status row.
   - `backend/models/maintenance.py` — read-only `dbo.*` for maintenance.
 - **Schemas:** `backend/schemas/` — Pydantic v2 models per module (`auth`, `gantt`, `production`, `planning`, `maintenance`, `reports`, `roles`, `config`, `koski_ia`).
 - **Routers** (one file per module under `backend/routers/`):
@@ -60,6 +60,7 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
   - `planning_engine.py` — capacity and feasibility calculations.
   - `report_service.py` — weekly summary + PDF generation (reportlab).
   - `working_hours.py` — operative-hour math; plant runs 24h Mon–Fri, weekends excluded.
+  - `ops_live.py` — **OPs en línea, solo API**. Rebuilds `planeacion.op_numeros_live` from the Siesa Connekta query `API_OPS_PRODUCCION` (`koscolombia_OrdenesProduccion`: one row per OP renglón with state, quantities, dates, `ruta_op`, pedidos, clientes). `dbo.op_numeros` (ETL, ~15 min delay, 2000-row cap) is no longer read. Match key per row: docto + tipo_inv + item; a matched row keeps its `Id` and any master data the API lacks (`ext1`, `ext2`, `lote`, `und_medida`, `id_item`, `bodega`, `cod_barras` — taken from the API automatically if the query adds columns with those names). New rows get `Id` = 1_000_000_000 + docto*100 + n. `created_at` = the OP's `Fecha_docto`. OPs that drop out of the API (closed/annulled in Siesa) are kept as history (`fuente='historial'`, `estados=3`, `estado_siesa='Cerrado'`) for `OPS_LIVE_RETENCION_DIAS`. A response with < 50% of the previous OPs is rejected unless the next one confirms it; if Siesa fails the table stays as is. Writes are a row diff (fast_executemany), guarded by `sp_getapplock` for multi-worker safety. Runs at startup, every `OPS_LIVE_INTERVALO_SEG` while the app has `/api` traffic (pauses after `OPS_LIVE_INACTIVIDAD_SEG` idle), right after `cerrar-op`/`cerrar-ops-masivo`, and on `POST /api/production/ops-live/sync`. Status: `GET /api/production/ops-live/estado`.
   - `koski_ia_service.py` — Anthropic Claude agentic loop (anthropic SDK) with hybrid model (Haiku fast / Sonnet deep) and the `gerente-procesos` skill embedded in a cacheable system block.
   - `koski_ia_tools.py` — tool implementations + `ANTHROPIC_TOOLS` exposed to Claude (input_schema format).
 
@@ -69,6 +70,8 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
 - **Pages** (`frontend/src/pages/`): `Login`, `Dashboard`, `Gantt`, `Planning`, `Orders`, `Maintenance`, `Reports`, `Usuarios`, `Configuracion`, `Chat`.
 - **Layout:** `frontend/src/components/Layout.tsx` — sidebar nav with `NAV` array; each entry has `modulo` key matching a permission key. Items are filtered by `user.permisos[modulo].ver`.
 - **Data fetching:** TanStack React Query for axios calls. Chat uses `useState` + `fetch` directly (streaming).
+- **OPs en línea:** `hooks/useOpsLive.ts` — `useOpsLiveWatcher()` (mounted once in `Layout`) polls `/ops-live/estado` every 20 s and invalidates OP queries (`orders`, `kanban`, `timeline`, `gantt`, `gantt-capacidades`, `ops-abiertas`, `kpis`) when `ultimo_cambio` changes. `components/OpsLiveBadge.tsx` shows "En línea con Siesa · hace X" + an Actualizar button (Orders, Planning headers). A new screen that shows OP data should add its query key to `CONSULTAS_DE_OPS`.
+- **Captura de datos desactivada:** `config/features.ts` — `CAPTURA_PRODUCCION` (Registrar Producción) and `CAPTURA_MANTENIMIENTO` (create tickets, change state, bitácora) are `false`; data capture moved to a separate app and this one is visualization/planning only. Backend endpoints are still in place.
 - **UI:** Tailwind CSS + lucide-react icons + Recharts (charts) + @dnd-kit (drag & drop in Planning board) + custom SVG Gantt.
 
 ### Key Architectural Constraints
@@ -115,8 +118,12 @@ ANTHROPIC_API_KEY=<sk-ant-... required for Koski IA>
 KOSKI_IA_MODEL_FAST=claude-haiku-4-5-20251001   # optional, default Haiku 4.5
 KOSKI_IA_MODEL_DEEP=claude-sonnet-4-6           # optional, default Sonnet 4.6
 API_CERRAR_OPS=<URL>               # Siesa external API for closing OPs (planning router)
-ConniKey=...
+API_OPS_PRODUCCION=<URL>           # Siesa Connekta koscolombia_OrdenesProduccion (OPs en línea); used as-is, ending in "&paginacion"
+ConniKey=...                       # CONNI_KEY / CONNI_TOKEN also accepted
 ConniToken=...
+OPS_LIVE_INTERVALO_SEG=60          # optional: background sync interval
+OPS_LIVE_INACTIVIDAD_SEG=900       # optional: stop syncing after this long without /api requests
+OPS_LIVE_RETENCION_DIAS=365        # optional: days to keep OPs that no longer appear in the API (closed), from fecha cumplida/terminación
 ```
 
 Frontend env files:

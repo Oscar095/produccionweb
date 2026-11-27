@@ -1,12 +1,13 @@
 import { useMemo, useState } from 'react'
-import { useQuery, useMutation } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { format, parseISO } from 'date-fns'
 import { es } from 'date-fns/locale'
 import {
   Search, Loader2, AlertCircle, ListChecks, Package,
   ChevronUp, ChevronDown, ChevronsUpDown,
 } from 'lucide-react'
-import { getOpsAbiertas, cerrarOPsMasivo, triggerRefreshWebhook, OpAbierta } from '../api/planning'
+import { getOpsAbiertas, cerrarOPsMasivo, OpAbierta } from '../api/planning'
+import { invalidarConsultasDeOps, OPS_LIVE_KEY } from '../hooks/useOpsLive'
 
 type SortKey =
   | 'docto' | 'item' | 'marca' | 'ruta_op'
@@ -35,6 +36,7 @@ const compareValues = (a: unknown, b: unknown, key: SortKey): number => {
 }
 
 export default function CierreMasivo() {
+  const qc = useQueryClient()
   const [seleccion, setSeleccion] = useState<Set<number>>(new Set())
   const [busqueda, setBusqueda] = useState('')
   const [sortKey, setSortKey] = useState<SortKey>('f851_fecha_terminacion')
@@ -51,7 +53,8 @@ export default function CierreMasivo() {
       ? ops.filter(o =>
           String(o.docto).includes(q) ||
           (o.item ?? '').toLowerCase().includes(q) ||
-          (o.marca ?? '').toLowerCase().includes(q)
+          (o.marca ?? '').toLowerCase().includes(q) ||
+          (o.ruta_op ?? '').toLowerCase().includes(q)
         )
       : ops
     const sorted = [...filtradas].sort((a, b) => {
@@ -63,19 +66,37 @@ export default function CierreMasivo() {
 
   const mutCerrar = useMutation({
     mutationFn: (doctos: number[]) => cerrarOPsMasivo(doctos),
-    onSettled: async (resp, err) => {
+    onSettled: async (resp, err, doctos) => {
+      // El backend ya trajo de Siesa el estado nuevo de las OPs: basta con refrescar.
+      invalidarConsultasDeOps(qc)
+      qc.invalidateQueries({ queryKey: OPS_LIVE_KEY })
+
       if (err) {
         const detail = (err as any)?.response?.data?.detail
         const msg = typeof detail === 'string'
           ? detail
           : JSON.stringify(detail ?? (err as any)?.message ?? 'Error desconocido')
         alert(`Error al cerrar las OPs:\n${msg}`)
-      } else if (resp) {
-        alert(`${resp.enviados} OP(s) enviadas a Siesa. Actualizando...`)
+        return
       }
-      try { await triggerRefreshWebhook() } catch { /* ignorar fallo del webhook */ }
-      await new Promise(r => setTimeout(r, 5000))
-      window.location.reload()
+
+      await qc.refetchQueries({ queryKey: ['ops-abiertas'] })
+      const abiertas = new Set((qc.getQueryData<OpAbierta[]>(['ops-abiertas']) ?? []).map(o => o.docto))
+      const siguenAbiertas = (doctos ?? []).filter(d => abiertas.has(d))
+      setSeleccion(new Set(siguenAbiertas))
+
+      const total = doctos?.length ?? 0
+      let msg: string
+      if (resp?.sync?.ok === false) {
+        msg = `${total} OP(s) enviadas a Siesa.\n\nNo se pudo confirmar con Siesa en este momento; ` +
+          'el listado se actualizará en la próxima sincronización (≈1 min).'
+      } else {
+        msg = `${total - siguenAbiertas.length} de ${total} OP(s) cerradas en Siesa.`
+        if (siguenAbiertas.length) {
+          msg += `\n\nSiesa aún las muestra abiertas: ${siguenAbiertas.join(', ')}. Quedan seleccionadas para revisarlas.`
+        }
+      }
+      alert(msg)
     },
   })
 
@@ -141,7 +162,7 @@ export default function CierreMasivo() {
                 type="text"
                 value={busqueda}
                 onChange={e => setBusqueda(e.target.value)}
-                placeholder="Buscar por OP, item o marca…"
+                placeholder="Buscar por OP, item, marca o ruta…"
                 className="pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-300 w-72"
               />
             </div>

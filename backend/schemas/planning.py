@@ -153,3 +153,4 @@ class CerrarMasivoOut(BaseModel):
     ok: bool
     enviados: int
     respuesta: dict
+    sync: Optional[dict] = None   # resultado de refrescar las OPs en línea tras el cierre

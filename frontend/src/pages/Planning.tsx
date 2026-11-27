@@ -4,13 +4,15 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { DndContext, closestCenter, DragEndEvent } from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { getKanban, bulkKanbanPrioridades, cerrarOP, resetKanbanPrioridades, triggerRefreshWebhook, toggleKanbanCheck } from '../api/planning'
+import { getKanban, bulkKanbanPrioridades, cerrarOP, resetKanbanPrioridades, toggleKanbanCheck } from '../api/planning'
+import { invalidarConsultasDeOps, OPS_LIVE_KEY } from '../hooks/useOpsLive'
+import OpsLiveBadge from '../components/OpsLiveBadge'
 import { format, startOfWeek, addWeeks, subWeeks, parseISO } from 'date-fns'
 import { es } from 'date-fns/locale'
 import {
   GripVertical, LayoutGrid, CalendarDays,
   Layers, Factory, Package, Clock, Inbox,
-  ChevronLeft, ChevronRight, CheckCircle2, Loader2, RotateCcw, RefreshCw,
+  ChevronLeft, ChevronRight, CheckCircle2, Loader2, RotateCcw,
   ListChecks, Search, X,
 } from 'lucide-react'
 import DeliveryTimeline from '../components/DeliveryTimeline'
@@ -336,9 +338,14 @@ export default function Planning() {
     mutationFn: (op_docto: number) => cerrarOP(op_docto),
     onMutate: (op_docto) => { setCerrandoOp(op_docto) },
     onSettled: () => { setCerrandoOp(null) },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['kanban'] })
-      alert('OP dada por cumplida correctamente.')
+    onSuccess: (resp) => {
+      // El backend ya sincronizó con Siesa tras el cierre: refrescar todo lo que muestra OPs.
+      invalidarConsultasDeOps(qc)
+      qc.invalidateQueries({ queryKey: OPS_LIVE_KEY })
+      const aviso = resp?.sync?.ok === false
+        ? '\n(No se pudo refrescar desde Siesa; se verá en la próxima sincronización.)'
+        : ''
+      alert(`OP dada por cumplida correctamente.${aviso}`)
     },
     onError: (err: any) => {
       const detail = err?.response?.data?.detail
@@ -374,17 +381,6 @@ export default function Planning() {
       alert('No se pudo actualizar el estado. Intenta de nuevo.')
     },
     onSettled: () => qc.invalidateQueries({ queryKey: ['kanban'] }),
-  })
-
-  const mutRefresh = useMutation({
-    mutationFn: () => triggerRefreshWebhook(),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['kanban'] })
-      qc.invalidateQueries({ queryKey: ['timeline'] })
-    },
-    onError: () => {
-      alert('No se pudo actualizar las órdenes. Intenta de nuevo.')
-    },
   })
 
   const handleDragEnd = (event: DragEndEvent, maquina_id: number, ordenes: OrdenCard[]) => {
@@ -450,14 +446,7 @@ export default function Planning() {
                 </button>
               </div>
 
-              <button
-                onClick={() => mutRefresh.mutate()}
-                disabled={mutRefresh.isPending}
-                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 disabled:opacity-70 disabled:cursor-wait text-white text-sm font-medium transition-all shadow-sm"
-              >
-                <RefreshCw size={15} className={mutRefresh.isPending ? 'animate-spin' : ''} />
-                {mutRefresh.isPending ? 'Actualizando...' : 'Actualizar Órdenes'}
-              </button>
+              <OpsLiveBadge />
             </div>
           </div>
 

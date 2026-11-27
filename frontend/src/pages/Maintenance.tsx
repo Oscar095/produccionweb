@@ -11,6 +11,7 @@ import {
   Wrench, Activity, Timer, Gauge, Search, Factory, Calendar, ListChecks,
 } from 'lucide-react'
 import Loading from '../components/Loading'
+import { CAPTURA_MANTENIMIENTO } from '../config/features'
 
 type Ticket = {
   Id: number; fecha: string; ticket: string
@@ -338,7 +339,7 @@ function TicketModal({ ticketId, onClose }: { ticketId: number; onClose: () => v
           </div>
 
           {/* Actualizar estado */}
-          {ticket.row_estado === 1 && (
+          {CAPTURA_MANTENIMIENTO && ticket.row_estado === 1 && (
             <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
               {!updatingEstado ? (
                 <button onClick={() => { setUpdatingEstado(true); setNuevoEstado('2') }}
@@ -385,14 +386,16 @@ function TicketModal({ ticketId, onClose }: { ticketId: number; onClose: () => v
                 <ListChecks size={15} className="text-slate-400" />
                 <span className="text-sm font-semibold text-slate-600 uppercase tracking-wide">Bitácora ({bitacoras.length})</span>
               </div>
-              <button onClick={() => setAddingEntry(v => !v)}
-                className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700 font-semibold">
-                <Plus size={14} /> Agregar entrada
-              </button>
+              {CAPTURA_MANTENIMIENTO && (
+                <button onClick={() => setAddingEntry(v => !v)}
+                  className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700 font-semibold">
+                  <Plus size={14} /> Agregar entrada
+                </button>
+              )}
             </div>
 
             {/* Botones de flujo de pruebas */}
-            <div className="flex gap-2 flex-wrap">
+            {CAPTURA_MANTENIMIENTO && <div className="flex gap-2 flex-wrap">
               {QUICK_ACTIONS.map(action => (
                 <button
                   key={action.tipo}
@@ -403,10 +406,10 @@ function TicketModal({ ticketId, onClose }: { ticketId: number; onClose: () => v
                   {action.label}
                 </button>
               ))}
-            </div>
+            </div>}
 
             {/* Formulario nueva entrada */}
-            {addingEntry && (
+            {CAPTURA_MANTENIMIENTO && addingEntry && (
               <div className="border border-blue-100 rounded-2xl p-4 space-y-3 bg-blue-50/60">
                 <div className="grid grid-cols-2 gap-3">
                   <Field label="Fecha">
@@ -697,12 +700,14 @@ export default function Maintenance() {
               </div>
               <h1 className="text-3xl font-bold text-white">Mantenimiento</h1>
             </div>
-            <button
-              onClick={() => setShowNuevo(true)}
-              className="flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-sm font-medium rounded-xl border border-white/20 transition-all backdrop-blur-sm"
-            >
-              <Plus size={15} /> Nuevo Ticket
-            </button>
+            {CAPTURA_MANTENIMIENTO && (
+              <button
+                onClick={() => setShowNuevo(true)}
+                className="flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-sm font-medium rounded-xl border border-white/20 transition-all backdrop-blur-sm"
+              >
+                <Plus size={15} /> Nuevo Ticket
+              </button>
+            )}
           </div>
 
           {/* Filters inside hero */}
@@ -833,7 +838,9 @@ export default function Maintenance() {
           <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-12 text-center">
             <Wrench size={40} className="mx-auto text-slate-200 mb-3" />
             <p className="text-slate-400 font-medium">No hay tickets para mostrar.</p>
-            <p className="text-slate-300 text-sm mt-1">Prueba cambiando el filtro o creando un ticket nuevo.</p>
+            <p className="text-slate-300 text-sm mt-1">
+              {CAPTURA_MANTENIMIENTO ? 'Prueba cambiando el filtro o creando un ticket nuevo.' : 'Prueba cambiando el filtro.'}
+            </p>
           </div>
         )}
 
@@ -858,7 +865,7 @@ export default function Maintenance() {
       {selectedTicketId != null && (
         <TicketModal ticketId={selectedTicketId} onClose={() => setSelectedTicketId(null)} />
       )}
-      {showNuevo && <NuevoTicketModal onClose={() => setShowNuevo(false)} />}
+      {CAPTURA_MANTENIMIENTO && showNuevo && <NuevoTicketModal onClose={() => setShowNuevo(false)} />}
     </div>
   )
 }

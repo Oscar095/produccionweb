@@ -7,6 +7,7 @@ import {
   Menu, X, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Settings, Bot, BarChart3,
 } from 'lucide-react'
 import PlanningLogo from './PlanningLogo'
+import { useOpsLiveWatcher } from '../hooks/useOpsLive'
 
 const NAV = [
   { to: '/dashboard',      label: 'Dashboard',               Icon: LayoutDashboard, modulo: 'dashboard' },
@@ -43,6 +44,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const [bannerVisible, setBannerVisible] = useState<boolean>(getInitialBanner)
   const [mobileOpen, setMobileOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(getInitialSidebarCollapsed)
+  // OPs en línea: refresca Kanban, Gantt, Órdenes, etc. cuando cambian en Siesa.
+  useOpsLiveWatcher()
 
   const handleLogout = () => {
     logout()

@@ -1,13 +1,23 @@
 import { useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   format, addDays,
   differenceInMinutes, differenceInDays, startOfDay,
 } from 'date-fns'
 import { es } from 'date-fns/locale'
-import { ChevronLeft, ChevronRight, ChevronDown, ChevronRight as ChevronRightSm, CalendarRange, Layers, GanttChartSquare } from 'lucide-react'
+import { ChevronLeft, ChevronRight, ChevronDown, ChevronRight as ChevronRightSm, CalendarRange, Layers, GanttChartSquare, ListChecks, Loader2, X } from 'lucide-react'
 import { getGanttData } from '../api/gantt'
+import { cerrarOPsMasivo } from '../api/planning'
 import Loading from '../components/Loading'
+import { invalidarConsultasDeOps, OPS_LIVE_KEY } from '../hooks/useOpsLive'
+import { usePermiso } from '../store/auth'
+
+type ErrorApi = { response?: { data?: { detail?: unknown } }, message?: string }
+const mensajeError = (err: unknown): string => {
+  const e = err as ErrorApi
+  const detail = e?.response?.data?.detail
+  return typeof detail === 'string' ? detail : JSON.stringify(detail ?? e?.message ?? 'Error desconocido')
+}
 
 type GanttOpDetalle = {
   docto: number
@@ -107,6 +117,11 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
   const [viewMode, setViewMode] = useState<ViewMode>('monthly')
   const [cursor, setCursor] = useState<Date>(() => startOfDay(new Date()))
   const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set())
+  // Cierre de OPs desde el detalle de cada centro (checkbox por OP → "Cerrar OPs").
+  const permisoCerrar = usePermiso('cerrar_op')
+  const puedeCerrarOps = permisoCerrar.ver && !kiosk
+  const [seleccion, setSeleccion] = useState<Set<number>>(new Set())
+  const qc = useQueryClient()
 
   const toggleExpand = (id: number) => {
     setExpandedIds(prev => {
@@ -136,7 +151,7 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
     refetchInterval: kiosk ? 60_000 : false,
   })
 
-  const recursos: GanttRecurso[] = data?.recursos ?? []
+  const recursos = useMemo<GanttRecurso[]>(() => data?.recursos ?? [], [data])
   const tareas: GanttTarea[] = data?.tareas ?? []
 
   // Ordenar las filas por nivel de ocupación (días de carga) de mayor a menor.
@@ -145,6 +160,76 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
     () => [...recursos].sort((a, b) => b.dias_estimados - a.dias_estimados),
     [recursos],
   )
+
+  // Solo cuentan las OPs seleccionadas que siguen en el Gantt (si otra persona las
+  // cerró o Siesa ya no las trae, se descartan solas de la selección).
+  const seleccionadas = useMemo(() => {
+    const visibles = new Set(recursos.flatMap(r => r.ops.map(o => o.docto)))
+    return [...seleccion].filter(d => visibles.has(d)).sort((a, b) => a - b)
+  }, [recursos, seleccion])
+
+  const toggleOp = (docto: number) => {
+    setSeleccion(prev => {
+      const next = new Set(prev)
+      if (next.has(docto)) next.delete(docto); else next.add(docto)
+      return next
+    })
+  }
+
+  const toggleTodasDelCentro = (rec: GanttRecurso) => {
+    setSeleccion(prev => {
+      const next = new Set(prev)
+      const todas = rec.ops.every(o => next.has(o.docto))
+      for (const o of rec.ops) {
+        if (todas) next.delete(o.docto); else next.add(o.docto)
+      }
+      return next
+    })
+  }
+
+  const ganttKey = ['gantt', viewMode, desde, hasta]
+
+  const mutCerrar = useMutation({
+    mutationFn: (doctos: number[]) => cerrarOPsMasivo(doctos),
+    onSettled: async (resp, err, doctos) => {
+      // El backend ya trajo de Siesa el estado nuevo: basta con refrescar las pantallas.
+      invalidarConsultasDeOps(qc)
+      qc.invalidateQueries({ queryKey: OPS_LIVE_KEY })
+
+      if (err) {
+        alert(`Error al cerrar las OPs:\n${mensajeError(err)}`)
+        return
+      }
+
+      await qc.refetchQueries({ queryKey: ganttKey, type: 'active' }, { cancelRefetch: false })
+      const datos = qc.getQueryData<{ recursos?: GanttRecurso[] }>(ganttKey)
+      const enGantt = new Set((datos?.recursos ?? []).flatMap(r => r.ops.map(o => o.docto)))
+      const siguenAbiertas = (doctos ?? []).filter(d => enGantt.has(d))
+      setSeleccion(new Set(siguenAbiertas))
+
+      const total = doctos?.length ?? 0
+      let msg: string
+      if (resp?.sync?.ok === false) {
+        msg = `${total} OP(s) enviadas a Siesa.\n\nNo se pudo confirmar con Siesa en este momento; ` +
+          'el Gantt se actualizará en la próxima sincronización (≈1 min).'
+      } else {
+        msg = `${total - siguenAbiertas.length} de ${total} OP(s) cerradas en Siesa.`
+        if (siguenAbiertas.length) {
+          msg += `\n\nSiesa aún las muestra abiertas: ${siguenAbiertas.join(', ')}. Quedan seleccionadas para revisarlas.`
+        }
+      }
+      alert(msg)
+    },
+  })
+
+  const onCerrarOps = () => {
+    if (!seleccionadas.length || mutCerrar.isPending) return
+    const lista = seleccionadas.length <= 20
+      ? seleccionadas.join(', ')
+      : `${seleccionadas.slice(0, 20).join(', ')} y ${seleccionadas.length - 20} más`
+    if (!confirm(`Vas a cerrar ${seleccionadas.length} OP(s) en Siesa:\n${lista}\n\n¿Continuar?`)) return
+    mutCerrar.mutate(seleccionadas)
+  }
 
   // Posición de la barra agregada dentro del rango actual.
   const posicionBarra = (inicio: string, fin: string) => {
@@ -240,6 +325,24 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                 >
                   Hoy
                 </button>
+                {puedeCerrarOps && (
+                  <button
+                    onClick={onCerrarOps}
+                    disabled={!seleccionadas.length || mutCerrar.isPending}
+                    title={seleccionadas.length
+                      ? `Cerrar en Siesa las ${seleccionadas.length} OP(s) seleccionadas`
+                      : 'Despliega un centro de trabajo y marca las OPs a cerrar'}
+                    className="flex items-center gap-2 px-4 py-2 bg-emerald-500 hover:bg-emerald-600 disabled:bg-white/10 disabled:text-white/50 disabled:border-white/20 disabled:cursor-not-allowed text-white text-sm font-medium rounded-xl border border-emerald-500 shadow-sm transition-all"
+                  >
+                    {mutCerrar.isPending ? <Loader2 size={16} className="animate-spin" /> : <ListChecks size={16} />}
+                    Cerrar OPs
+                    {seleccionadas.length > 0 && (
+                      <span className="ml-0.5 px-1.5 py-0.5 rounded-md bg-white/25 text-xs font-bold tabular-nums">
+                        {seleccionadas.length}
+                      </span>
+                    )}
+                  </button>
+                )}
               </div>
           </div>
 
@@ -355,6 +458,8 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                   const rowBg = idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/60'
                   const expanded = expandedIds.has(rec.id)
                   const estadoInfo = tarea ? ESTADO_LABEL[tarea.estado] : null
+                  const selEnCentro = puedeCerrarOps ? rec.ops.filter(o => seleccion.has(o.docto)).length : 0
+                  const todasSel = selEnCentro > 0 && selEnCentro === rec.ops.length
 
                   return (
                     <div key={rec.id} className="border-b border-slate-100 last:border-b-0">
@@ -397,6 +502,11 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                                   style={{ backgroundColor: `${estadoInfo.color}20`, color: estadoInfo.color }}
                                 >
                                   {estadoInfo.label}
+                                </span>
+                              )}
+                              {selEnCentro > 0 && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-700">
+                                  {selEnCentro} sel.
                                 </span>
                               )}
                             </div>
@@ -510,6 +620,18 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                               <table className="w-full text-xs">
                                 <thead>
                                   <tr className="text-left text-slate-500 uppercase tracking-wide">
+                                    {puedeCerrarOps && (
+                                      <th className="px-2 py-1.5 w-8">
+                                        <input
+                                          type="checkbox"
+                                          checked={todasSel}
+                                          ref={el => { if (el) el.indeterminate = selEnCentro > 0 && !todasSel }}
+                                          onChange={() => toggleTodasDelCentro(rec)}
+                                          title={todasSel ? 'Quitar todas' : 'Seleccionar todas las OPs de este centro'}
+                                          className="w-4 h-4 accent-emerald-500 cursor-pointer align-middle"
+                                        />
+                                      </th>
+                                    )}
                                     <th className="px-2 py-1.5 font-semibold">Estado</th>
                                     <th className="px-2 py-1.5 font-semibold">OP</th>
                                     <th className="px-2 py-1.5 font-semibold">Item</th>
@@ -520,12 +642,29 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {rec.ops.map(op => (
+                                  {rec.ops.map(op => {
+                                    const marcada = puedeCerrarOps && seleccion.has(op.docto)
+                                    return (
                                     <tr
                                       key={op.docto}
-                                      className="border-t border-slate-200/70 hover:bg-white"
+                                      onClick={puedeCerrarOps ? () => toggleOp(op.docto) : undefined}
+                                      className={`border-t border-slate-200/70 ${
+                                        marcada ? 'bg-emerald-50' : 'hover:bg-white'
+                                      } ${puedeCerrarOps ? 'cursor-pointer' : ''}`}
                                       style={{ borderLeft: `3px solid ${op.color}` }}
                                     >
+                                      {puedeCerrarOps && (
+                                        <td className="px-2 py-1.5">
+                                          <input
+                                            type="checkbox"
+                                            checked={marcada}
+                                            onChange={() => toggleOp(op.docto)}
+                                            onClick={e => e.stopPropagation()}
+                                            title={`Seleccionar OP ${op.docto} para cerrar`}
+                                            className="w-4 h-4 accent-emerald-500 cursor-pointer align-middle"
+                                          />
+                                        </td>
+                                      )}
                                       <td className="px-2 py-1.5">
                                         <span
                                           className="inline-flex items-center gap-1.5 font-semibold text-[11px] px-1.5 py-0.5 rounded"
@@ -551,7 +690,8 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                                       <td className="px-2 py-1.5 text-slate-600">{fmtFecha(op.fecha_entrega)}</td>
                                       <td className="px-2 py-1.5 text-slate-600">{fmtFecha(op.fecha_fin_proyectada)}</td>
                                     </tr>
-                                  ))}
+                                    )
+                                  })}
                                 </tbody>
                               </table>
                             </div>
@@ -566,6 +706,31 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
           </div>
         )}
       </div>
+
+      {/* Barra flotante: el botón del encabezado queda arriba al bajar por la lista */}
+      {puedeCerrarOps && seleccionadas.length > 0 && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 pl-5 pr-2 py-2 rounded-2xl bg-slate-900 text-white shadow-2xl border border-white/10">
+          <span className="text-sm">
+            <span className="font-bold tabular-nums">{seleccionadas.length}</span>{' '}
+            OP{seleccionadas.length === 1 ? '' : 's'} seleccionada{seleccionadas.length === 1 ? '' : 's'}
+          </span>
+          <button
+            onClick={() => setSeleccion(new Set())}
+            disabled={mutCerrar.isPending}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-slate-300 hover:text-white hover:bg-white/10 disabled:opacity-50 transition"
+          >
+            <X size={14} /> Limpiar
+          </button>
+          <button
+            onClick={onCerrarOps}
+            disabled={mutCerrar.isPending}
+            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 disabled:opacity-60 text-white text-sm font-medium transition"
+          >
+            {mutCerrar.isPending ? <Loader2 size={15} className="animate-spin" /> : <ListChecks size={15} />}
+            {mutCerrar.isPending ? 'Cerrando en Siesa…' : 'Cerrar OPs'}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
