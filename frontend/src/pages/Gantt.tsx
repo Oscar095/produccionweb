@@ -7,7 +7,7 @@ import {
 import { es } from 'date-fns/locale'
 import { ChevronLeft, ChevronRight, ChevronDown, ChevronRight as ChevronRightSm, CalendarRange, Layers, GanttChartSquare, ListChecks, Loader2, X } from 'lucide-react'
 import { getGanttData } from '../api/gantt'
-import { cerrarOPsMasivo } from '../api/planning'
+import { cerrarOPsMasivo, resumenCierreMasivo } from '../api/planning'
 import Loading from '../components/Loading'
 import { invalidarConsultasDeOps, OPS_LIVE_KEY } from '../hooks/useOpsLive'
 import { usePermiso } from '../store/auth'
@@ -187,38 +187,22 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
     })
   }
 
-  const ganttKey = ['gantt', viewMode, desde, hasta]
-
   const mutCerrar = useMutation({
     mutationFn: (doctos: number[]) => cerrarOPsMasivo(doctos),
-    onSettled: async (resp, err, doctos) => {
+    onSettled: (resp, err) => {
       // El backend ya trajo de Siesa el estado nuevo: basta con refrescar las pantallas.
       invalidarConsultasDeOps(qc)
       qc.invalidateQueries({ queryKey: OPS_LIVE_KEY })
 
-      if (err) {
+      if (err || !resp) {
         alert(`Error al cerrar las OPs:\n${mensajeError(err)}`)
         return
       }
 
-      await qc.refetchQueries({ queryKey: ganttKey, type: 'active' }, { cancelRefetch: false })
-      const datos = qc.getQueryData<{ recursos?: GanttRecurso[] }>(ganttKey)
-      const enGantt = new Set((datos?.recursos ?? []).flatMap(r => r.ops.map(o => o.docto)))
-      const siguenAbiertas = (doctos ?? []).filter(d => enGantt.has(d))
-      setSeleccion(new Set(siguenAbiertas))
-
-      const total = doctos?.length ?? 0
-      let msg: string
-      if (resp?.sync?.ok === false) {
-        msg = `${total} OP(s) enviadas a Siesa.\n\nNo se pudo confirmar con Siesa en este momento; ` +
-          'el Gantt se actualizará en la próxima sincronización (≈1 min).'
-      } else {
-        msg = `${total - siguenAbiertas.length} de ${total} OP(s) cerradas en Siesa.`
-        if (siguenAbiertas.length) {
-          msg += `\n\nSiesa aún las muestra abiertas: ${siguenAbiertas.join(', ')}. Quedan seleccionadas para revisarlas.`
-        }
-      }
-      alert(msg)
+      // Las que Siesa no cerró quedan seleccionadas; las cerradas salen del Gantt.
+      const { mensaje, pendientes } = resumenCierreMasivo(resp)
+      setSeleccion(new Set(pendientes))
+      alert(mensaje)
     },
   })
 

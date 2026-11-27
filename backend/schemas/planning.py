@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, List, Optional
 from pydantic import BaseModel
 
 
@@ -149,8 +149,16 @@ class CerrarMasivoIn(BaseModel):
     op_doctos: List[int]
 
 
+class CierreFallidoOut(BaseModel):
+    docto: int
+    error: str                    # mensaje de Siesa para esa OP
+
+
 class CerrarMasivoOut(BaseModel):
-    ok: bool
+    ok: bool                      # True si todas quedaron cerradas
     enviados: int
-    respuesta: dict
+    cerradas: List[int] = []
+    fallidas: List[CierreFallidoOut] = []   # Siesa las rechazó (siguen abiertas)
+    sin_confirmar: List[int] = []           # Siesa las aceptó, pero aún aparecen abiertas
+    respuesta: Optional[Any] = None         # respuesta de Siesa al lote (si lo aceptó completo)
     sync: Optional[dict] = None   # resultado de refrescar las OPs en línea tras el cierre

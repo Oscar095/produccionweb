@@ -6,7 +6,7 @@ import {
   Search, Loader2, AlertCircle, ListChecks, Package,
   ChevronUp, ChevronDown, ChevronsUpDown,
 } from 'lucide-react'
-import { getOpsAbiertas, cerrarOPsMasivo, OpAbierta } from '../api/planning'
+import { getOpsAbiertas, cerrarOPsMasivo, resumenCierreMasivo, OpAbierta } from '../api/planning'
 import { invalidarConsultasDeOps, OPS_LIVE_KEY } from '../hooks/useOpsLive'
 
 type SortKey =
@@ -66,37 +66,24 @@ export default function CierreMasivo() {
 
   const mutCerrar = useMutation({
     mutationFn: (doctos: number[]) => cerrarOPsMasivo(doctos),
-    onSettled: async (resp, err, doctos) => {
+    onSettled: (resp, err) => {
       // El backend ya trajo de Siesa el estado nuevo de las OPs: basta con refrescar.
       invalidarConsultasDeOps(qc)
       qc.invalidateQueries({ queryKey: OPS_LIVE_KEY })
 
-      if (err) {
-        const detail = (err as any)?.response?.data?.detail
+      if (err || !resp) {
+        const e = err as { response?: { data?: { detail?: unknown } }, message?: string } | null
+        const detail = e?.response?.data?.detail
         const msg = typeof detail === 'string'
           ? detail
-          : JSON.stringify(detail ?? (err as any)?.message ?? 'Error desconocido')
+          : JSON.stringify(detail ?? e?.message ?? 'Error desconocido')
         alert(`Error al cerrar las OPs:\n${msg}`)
         return
       }
 
-      await qc.refetchQueries({ queryKey: ['ops-abiertas'] })
-      const abiertas = new Set((qc.getQueryData<OpAbierta[]>(['ops-abiertas']) ?? []).map(o => o.docto))
-      const siguenAbiertas = (doctos ?? []).filter(d => abiertas.has(d))
-      setSeleccion(new Set(siguenAbiertas))
-
-      const total = doctos?.length ?? 0
-      let msg: string
-      if (resp?.sync?.ok === false) {
-        msg = `${total} OP(s) enviadas a Siesa.\n\nNo se pudo confirmar con Siesa en este momento; ` +
-          'el listado se actualizará en la próxima sincronización (≈1 min).'
-      } else {
-        msg = `${total - siguenAbiertas.length} de ${total} OP(s) cerradas en Siesa.`
-        if (siguenAbiertas.length) {
-          msg += `\n\nSiesa aún las muestra abiertas: ${siguenAbiertas.join(', ')}. Quedan seleccionadas para revisarlas.`
-        }
-      }
-      alert(msg)
+      const { mensaje, pendientes } = resumenCierreMasivo(resp)
+      setSeleccion(new Set(pendientes))
+      alert(mensaje)
     },
   })
 

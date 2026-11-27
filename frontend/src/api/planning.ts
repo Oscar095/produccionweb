@@ -64,5 +64,38 @@ export type OpAbierta = {
 export const getOpsAbiertas = (): Promise<OpAbierta[]> =>
   api.get('/api/planning/ops-abiertas').then(r => r.data)
 
-export const cerrarOPsMasivo = (op_doctos: number[]) =>
+export type CerrarMasivoResp = {
+  ok: boolean
+  enviados: number
+  cerradas: number[]
+  fallidas: Array<{ docto: number; error: string }>   // Siesa las rechazó: siguen abiertas
+  sin_confirmar: number[]                            // Siesa las aceptó, pero aún aparecen abiertas
+  sync?: { ok?: boolean | null } | null
+}
+
+/** Cierra varias OPs en Siesa. Si una falla, las demás se cierran igual y la fallida vuelve con su error. */
+export const cerrarOPsMasivo = (op_doctos: number[]): Promise<CerrarMasivoResp> =>
   api.post('/api/planning/cerrar-ops-masivo', { op_doctos }).then(r => r.data)
+
+/** Mensaje para el usuario y OPs que conviene dejar seleccionadas (las que no se cerraron). */
+export function resumenCierreMasivo(r: CerrarMasivoResp): { mensaje: string; pendientes: number[] } {
+  const confirmado = r.sync?.ok === true
+  const partes = [
+    confirmado
+      ? `${r.cerradas.length} de ${r.enviados} OP(s) cerradas en Siesa.`
+      : `${r.cerradas.length} de ${r.enviados} OP(s) enviadas a Siesa. No se pudo confirmar el estado en este momento; ` +
+        'el listado se actualizará en la próxima sincronización (≈1 min).',
+  ]
+  if (r.fallidas.length) {
+    const MAX = 15
+    const lineas = r.fallidas.slice(0, MAX).map(f => `• OP ${f.docto}: ${f.error}`)
+    if (r.fallidas.length > MAX) lineas.push(`… y ${r.fallidas.length - MAX} más`)
+    partes.push(`No se pudieron cerrar (${r.fallidas.length}):\n${lineas.join('\n')}`)
+  }
+  if (r.sin_confirmar.length) {
+    partes.push(`Siesa las aceptó, pero aún aparecen abiertas: ${r.sin_confirmar.join(', ')}.`)
+  }
+  const pendientes = [...r.fallidas.map(f => f.docto), ...r.sin_confirmar]
+  if (pendientes.length) partes.push('Quedan seleccionadas para revisarlas.')
+  return { mensaje: partes.join('\n\n'), pendientes }
+}
