@@ -18,6 +18,10 @@ class RutaSiesa(Base):
     orden       = Column(Integer, nullable=False, default=0, server_default="0")
     activo      = Column(Boolean, default=True)
     created_at  = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    # Código de la ruta en Siesa (f808_id). Llave estable para la sincronización;
+    # nombre_ruta = f808_descripcion, que es lo que trae dbo.op_numeros.ruta_op.
+    codigo_siesa    = Column(String(20))
+    sincronizado_at = Column(DateTime)
 
     maquinas = relationship("Maquina", back_populates="ruta_siesa_obj")
 

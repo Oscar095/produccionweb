@@ -11,8 +11,10 @@ from schemas.config import (
     MaquinaCreate, MaquinaUpdate, MaquinaOut,
     CentroCostosOut, EstadoMaquinaOut,
     RutaSiesaOut, RutaSiesaCreate, RutaSiesaUpdate,
+    RutaSyncIn, RutaSyncOut,
     MetaKPIOut, MetaKPIUpdate,
 )
+from services.siesa_service import sync_rutas_siesa, SiesaError, SiesaConfigError
 
 router = APIRouter(prefix="/api/config", tags=["config"])
 
@@ -191,6 +193,22 @@ def update_ruta_siesa(
     db.commit()
     db.refresh(rs)
     return rs
+
+
+@router.post("/rutas-siesa/sync", response_model=RutaSyncOut)
+def sync_rutas(
+    body: RutaSyncIn,
+    db: Session = Depends(get_db),
+    _=Depends(require_roles("Administrador", "Supervisor")),
+):
+    """Sincroniza rutas desde Siesa (API_RUTAS_SIESA).
+    aplicar=false devuelve la vista previa sin escribir; aplicar=true guarda."""
+    try:
+        return sync_rutas_siesa(db, aplicar=body.aplicar, activar_nuevas=body.activar_nuevas)
+    except SiesaConfigError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    except SiesaError as e:
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 # ─── Metas KPI ───────────────────────────────────────────────────────────────

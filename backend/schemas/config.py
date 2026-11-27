@@ -1,4 +1,5 @@
-from typing import Optional
+from datetime import datetime
+from typing import List, Optional
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -22,6 +23,8 @@ class RutaSiesaOut(BaseModel):
     descripcion: Optional[str] = None
     orden: int = 0
     activo: bool
+    codigo_siesa: Optional[str] = None
+    sincronizado_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
@@ -29,6 +32,34 @@ class RutaSiesaOut(BaseModel):
     @classmethod
     def _orden_default(cls, v):
         return 0 if v is None else v
+
+
+class RutaSyncIn(BaseModel):
+    # False = solo vista previa (no escribe nada). True = aplica los cambios.
+    aplicar: bool = False
+    # Si True, las rutas nuevas se crean activas (aparecen en Gantt y en el selector
+    # de máquinas). Por defecto entran inactivas para no alterar el Gantt.
+    activar_nuevas: bool = False
+
+
+class RutaSyncItem(BaseModel):
+    id: Optional[int] = None          # None para rutas nuevas en vista previa
+    codigo_siesa: str
+    nombre_ruta: str
+    nombre_anterior: Optional[str] = None
+    activo: Optional[bool] = None
+    cambios: List[str] = []
+
+
+class RutaSyncOut(BaseModel):
+    aplicado: bool
+    total_siesa: int
+    nuevas: List[RutaSyncItem]
+    actualizadas: List[RutaSyncItem]
+    desactivadas: List[RutaSyncItem]
+    conflictos: List[RutaSyncItem]
+    vinculadas: int                   # existentes que solo se enlazaron a su código Siesa
+    sin_cambios: int
 
 
 class RutaSiesaCreate(BaseModel):

@@ -159,6 +159,29 @@ def startup():
     except Exception as e:
         print(f"[startup] ERROR migrando 'orden' en rutas_siesa: {e}")
 
+    # Migración idempotente: columnas de sincronización con Siesa en rutas_siesa
+    try:
+        with engine.connect() as conn:
+            for col, ddl in (
+                ("codigo_siesa", "NVARCHAR(20) NULL"),
+                ("sincronizado_at", "DATETIME NULL"),
+            ):
+                conn.execute(text(f"""
+                    IF NOT EXISTS (
+                        SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+                        WHERE TABLE_SCHEMA = 'planeacion'
+                          AND TABLE_NAME   = 'rutas_siesa'
+                          AND COLUMN_NAME  = '{col}'
+                    )
+                    BEGIN
+                        EXEC('ALTER TABLE planeacion.rutas_siesa ADD {col} {ddl}');
+                    END
+                """))
+            conn.commit()
+            print("[startup] migración sync Siesa en rutas_siesa OK")
+    except Exception as e:
+        print(f"[startup] ERROR migrando sync Siesa en rutas_siesa: {e}")
+
     # Migración idempotente: agregar calcula_capacidad a dbo.maquinas
     try:
         with engine.connect() as conn:

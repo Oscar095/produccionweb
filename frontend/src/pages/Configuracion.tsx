@@ -3,11 +3,14 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   getMaquinas, createMaquina, updateMaquina,
   getCentrosCostos, getEstadosMaquinas,
-  getRutasSiesa, createRutaSiesa, updateRutaSiesa,
+  getRutasSiesa, createRutaSiesa, updateRutaSiesa, syncRutasSiesa,
   getMetas, updateMeta,
 } from '../api/config'
 import { usePermiso } from '../store/auth'
-import { PlusCircle, Pencil, X, Cpu, Route, Settings, Layers, Target, Check } from 'lucide-react'
+import {
+  PlusCircle, Pencil, X, Cpu, Route, Settings, Layers, Target, Check,
+  RefreshCw, AlertTriangle, CheckCircle2,
+} from 'lucide-react'
 import Loading from '../components/Loading'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -25,7 +28,33 @@ type Maquina = {
 }
 type CentroCostos = { id: number; centro: string }
 type EstadoMaquina = { id: number; estado_descripcion: string }
-type RutaSiesa = { id: number; nombre_ruta: string; descripcion: string | null; orden: number; activo: boolean }
+type RutaSiesa = {
+  id: number
+  nombre_ruta: string
+  descripcion: string | null
+  orden: number
+  activo: boolean
+  codigo_siesa: string | null
+  sincronizado_at: string | null
+}
+type RutaSyncItem = {
+  id: number | null
+  codigo_siesa: string
+  nombre_ruta: string
+  nombre_anterior: string | null
+  activo: boolean | null
+  cambios: string[]
+}
+type RutaSyncResult = {
+  aplicado: boolean
+  total_siesa: number
+  nuevas: RutaSyncItem[]
+  actualizadas: RutaSyncItem[]
+  desactivadas: RutaSyncItem[]
+  conflictos: RutaSyncItem[]
+  vinculadas: number
+  sin_cambios: number
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 const INPUT  = 'w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-700 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 shadow-sm'
@@ -40,10 +69,10 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   )
 }
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+function Modal({ title, onClose, children, wide = false }: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
   return (
     <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-2xl shadow-xl w-full max-w-md flex flex-col border border-slate-100">
+      <div className={`bg-white rounded-2xl shadow-xl w-full ${wide ? 'max-w-2xl max-h-[90vh]' : 'max-w-md'} flex flex-col border border-slate-100`}>
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 shrink-0">
           <h3 className="font-semibold text-slate-800">{title}</h3>
           <button
@@ -53,10 +82,21 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
             <X size={20} />
           </button>
         </div>
-        <div className="p-6 space-y-4">{children}</div>
+        <div className={`p-6 space-y-4 ${wide ? 'overflow-y-auto' : ''}`}>{children}</div>
       </div>
     </div>
   )
+}
+
+type ApiError = { response?: { data?: { detail?: string } } }
+const apiErrorMsg = (err: unknown, fallback: string) => (err as ApiError)?.response?.data?.detail ?? fallback
+
+// El backend guarda fechas en UTC sin zona; se marcan como UTC para mostrarlas en hora local.
+function fmtFechaUTC(s: string | null) {
+  if (!s) return null
+  const iso = /[zZ]|[+-]\d\d:\d\d$/.test(s) ? s : `${s}Z`
+  const d = new Date(iso)
+  return isNaN(d.getTime()) ? null : d.toLocaleString('es-CO', { dateStyle: 'medium', timeStyle: 'short' })
 }
 
 // ─── Form de máquina ─────────────────────────────────────────────────────────
@@ -336,6 +376,222 @@ function TabMaquinas() {
 type RutaForm = { nombre_ruta: string; descripcion: string; orden: string; activo: boolean }
 const EMPTY_RUTA_FORM: RutaForm = { nombre_ruta: '', descripcion: '', orden: '0', activo: true }
 
+// ─── Modal: actualizar rutas desde Siesa ──────────────────────────────────────
+function SyncSection({ title, tone, items, render }: {
+  title: string
+  tone: 'blue' | 'amber' | 'slate' | 'rose'
+  items: RutaSyncItem[]
+  render: (it: RutaSyncItem) => React.ReactNode
+}) {
+  if (items.length === 0) return null
+  const tones = {
+    blue:  'bg-blue-50 text-blue-700',
+    amber: 'bg-amber-50 text-amber-700',
+    slate: 'bg-slate-100 text-slate-600',
+    rose:  'bg-rose-50 text-rose-700',
+  }
+  return (
+    <div className="border border-slate-100 rounded-xl overflow-hidden">
+      <div className={`px-4 py-2 text-xs font-semibold uppercase tracking-wide ${tones[tone]}`}>
+        {title} ({items.length})
+      </div>
+      <ul className="max-h-48 overflow-y-auto divide-y divide-slate-100">
+        {items.map(it => (
+          <li key={`${it.codigo_siesa}-${it.id ?? 'n'}`} className="px-4 py-2 text-sm text-slate-700">
+            {render(it)}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+function SyncRutasModal({ onClose }: { onClose: () => void }) {
+  const qc = useQueryClient()
+  const [activarNuevas, setActivarNuevas] = useState(false)
+
+  const preview = useQuery<RutaSyncResult>({
+    queryKey: ['rutas-sync-preview'],
+    queryFn: () => syncRutasSiesa({ aplicar: false }),
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+
+  const aplicar = useMutation<RutaSyncResult>({
+    mutationFn: () => syncRutasSiesa({ aplicar: true, activar_nuevas: activarNuevas }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['config-rutas'] })
+      qc.invalidateQueries({ queryKey: ['config-maquinas'] })
+      qc.invalidateQueries({ queryKey: ['gantt'] })
+    },
+  })
+
+  const p = preview.data
+  const hayCambios = !!p && (p.nuevas.length + p.actualizadas.length + p.desactivadas.length + p.vinculadas) > 0
+  const r = aplicar.data
+
+  return (
+    <Modal title="Actualizar rutas desde Siesa" onClose={onClose} wide>
+      {preview.isLoading && <Loading label="Consultando rutas en Siesa..." />}
+
+      {preview.isError && (
+        <div className="space-y-3">
+          <div className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 text-rose-700 text-sm">
+            <AlertTriangle size={16} className="mt-0.5 flex-shrink-0" />
+            <span>{apiErrorMsg(preview.error, 'No se pudo consultar Siesa')}</span>
+          </div>
+          <button
+            onClick={() => preview.refetch()}
+            className="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-xl px-5 py-2.5 shadow-sm transition-all"
+          >
+            Reintentar
+          </button>
+        </div>
+      )}
+
+      {/* ── Resultado ya aplicado ── */}
+      {r && (
+        <div className="space-y-4">
+          <div className="flex items-start gap-2 p-4 rounded-xl bg-emerald-50 text-emerald-700 text-sm">
+            <CheckCircle2 size={18} className="mt-0.5 flex-shrink-0" />
+            <div>
+              <p className="font-semibold">Rutas actualizadas</p>
+              <p className="mt-0.5">
+                {r.nuevas.length} creada(s) · {r.actualizadas.length} renombrada(s) · {r.desactivadas.length} desactivada(s)
+                {r.vinculadas > 0 && ` · ${r.vinculadas} vinculada(s) a su código Siesa`}
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-xl px-5 py-2.5 shadow-sm transition-all"
+          >
+            Cerrar
+          </button>
+        </div>
+      )}
+
+      {/* ── Vista previa ── */}
+      {p && !r && (
+        <div className="space-y-4">
+          <p className="text-sm text-slate-600">
+            Siesa tiene <span className="font-semibold text-slate-800">{p.total_siesa}</span> rutas.
+            {hayCambios ? ' Estos son los cambios que se aplicarán:' : ''}
+          </p>
+
+          {!hayCambios && (
+            <div className="flex items-start gap-2 p-4 rounded-xl bg-emerald-50 text-emerald-700 text-sm">
+              <CheckCircle2 size={18} className="mt-0.5 flex-shrink-0" />
+              <span>Las rutas ya están al día con Siesa. No hay nada que actualizar.</span>
+            </div>
+          )}
+
+          <SyncSection
+            title="Rutas nuevas"
+            tone="blue"
+            items={p.nuevas}
+            render={it => (
+              <div className="flex items-center justify-between gap-3">
+                <span className="font-medium">{it.nombre_ruta}</span>
+                <span className="text-xs text-slate-400 font-mono">{it.codigo_siesa}</span>
+              </div>
+            )}
+          />
+
+          {p.nuevas.length > 0 && (
+            <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 text-sm text-slate-600 cursor-pointer hover:bg-slate-50">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                checked={activarNuevas}
+                onChange={e => setActivarNuevas(e.target.checked)}
+              />
+              <span>
+                Crear las rutas nuevas como <span className="font-semibold">activas</span>.
+                <span className="block text-xs text-slate-400 mt-0.5">
+                  Si no lo marcas, entran inactivas: no aparecen en el Gantt ni en el selector de máquinas
+                  hasta que las actives una por una.
+                </span>
+              </span>
+            </label>
+          )}
+
+          <SyncSection
+            title="Cambian de nombre"
+            tone="amber"
+            items={p.actualizadas}
+            render={it => (
+              <div>
+                <span className="text-slate-400 line-through">{it.nombre_anterior}</span>
+                <span className="mx-2 text-slate-400">→</span>
+                <span className="font-medium">{it.nombre_ruta}</span>
+              </div>
+            )}
+          />
+
+          <SyncSection
+            title="Se desactivarán"
+            tone="slate"
+            items={p.desactivadas}
+            render={it => (
+              <div>
+                <span className="font-medium">{it.nombre_ruta}</span>
+                <span className="block text-xs text-slate-500 mt-0.5">{it.cambios.join(' · ')}</span>
+              </div>
+            )}
+          />
+
+          <SyncSection
+            title="Conflictos (no se modifican)"
+            tone="rose"
+            items={p.conflictos}
+            render={it => (
+              <div>
+                <span className="font-medium">{it.nombre_ruta}</span>
+                <span className="block text-xs text-rose-600 mt-0.5">{it.cambios.join(' · ')}</span>
+              </div>
+            )}
+          />
+
+          {(p.vinculadas > 0 || p.sin_cambios > 0) && (
+            <p className="text-xs text-slate-400">
+              {p.vinculadas > 0 && `${p.vinculadas} ruta(s) existente(s) se vincularán a su código Siesa. `}
+              {p.sin_cambios > 0 && `${p.sin_cambios} sin cambios.`}
+              {' '}El orden y la descripción de las rutas existentes no se modifican.
+            </p>
+          )}
+
+          {aplicar.isError && (
+            <p className="text-rose-500 text-xs text-center">
+              {apiErrorMsg(aplicar.error, 'Error al aplicar la actualización')}
+            </p>
+          )}
+
+          <div className="flex gap-3 pt-1">
+            <button
+              onClick={onClose}
+              className="flex-1 bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 font-medium rounded-xl px-5 py-2.5 transition-all"
+            >
+              {hayCambios ? 'Cancelar' : 'Cerrar'}
+            </button>
+            {hayCambios && (
+              <button
+                onClick={() => aplicar.mutate()}
+                disabled={aplicar.isPending}
+                className="flex-1 flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium rounded-xl px-5 py-2.5 shadow-sm transition-all"
+              >
+                <RefreshCw size={15} className={aplicar.isPending ? 'animate-spin' : ''} />
+                {aplicar.isPending ? 'Aplicando...' : 'Aplicar actualización'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </Modal>
+  )
+}
+
 // ─── Tab: Rutas SIESA ─────────────────────────────────────────────────────────
 function TabRutasSiesa() {
   const qc = useQueryClient()
@@ -343,9 +599,13 @@ function TabRutasSiesa() {
 
   const { data: rutas = [], isLoading } = useQuery<RutaSiesa[]>({ queryKey: ['config-rutas'], queryFn: getRutasSiesa })
 
-  const [modal, setModal] = useState<'nueva' | 'editar' | null>(null)
+  const [modal, setModal] = useState<'nueva' | 'editar' | 'sync' | null>(null)
   const [selected, setSelected] = useState<RutaSiesa | null>(null)
   const [form, setForm] = useState<RutaForm>(EMPTY_RUTA_FORM)
+
+  const ultimaSync = fmtFechaUTC(
+    rutas.reduce<string | null>((max, r) => (r.sincronizado_at && (!max || r.sincronizado_at > max) ? r.sincronizado_at : max), null),
+  )
 
   const invalidate = () => qc.invalidateQueries({ queryKey: ['config-rutas'] })
 
@@ -382,17 +642,29 @@ function TabRutasSiesa() {
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
                 {rutas.length} ruta(s) registrada(s) en el sistema
+                {' · '}
+                {ultimaSync ? `Última actualización desde Siesa: ${ultimaSync}` : 'Nunca actualizadas desde Siesa'}
               </p>
             </div>
           </div>
-          {permiso.crear && (
-            <button
-              onClick={openNueva}
-              className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-xl px-5 py-2.5 text-sm shadow-sm transition-all"
-            >
-              <PlusCircle size={16} /> Nueva Ruta
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {permiso.editar && (
+              <button
+                onClick={() => setModal('sync')}
+                className="flex items-center gap-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium rounded-xl px-5 py-2.5 text-sm shadow-sm transition-all"
+              >
+                <RefreshCw size={16} /> Actualizar desde Siesa
+              </button>
+            )}
+            {permiso.crear && (
+              <button
+                onClick={openNueva}
+                className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-xl px-5 py-2.5 text-sm shadow-sm transition-all"
+              >
+                <PlusCircle size={16} /> Nueva Ruta
+              </button>
+            )}
+          </div>
         </div>
 
         {isLoading && <Loading label="Cargando rutas..." />}
@@ -432,7 +704,12 @@ function TabRutasSiesa() {
                         <div className="w-7 h-7 rounded-lg bg-violet-100 flex items-center justify-center flex-shrink-0">
                           <Route size={13} className="text-violet-600" />
                         </div>
-                        <span className="font-medium text-slate-700">{r.nombre_ruta}</span>
+                        <div className="min-w-0">
+                          <span className="font-medium text-slate-700">{r.nombre_ruta}</span>
+                          {r.codigo_siesa && (
+                            <span className="block text-[11px] text-slate-400 font-mono">Siesa: {r.codigo_siesa}</span>
+                          )}
+                        </div>
                       </div>
                     </td>
                     <td className="px-4 py-3 text-slate-500 text-xs">
@@ -512,10 +789,16 @@ function TabRutasSiesa() {
         <Modal title={`Editar — ${selected.nombre_ruta}`} onClose={() => setModal(null)}>
           <Field label="Nombre de ruta *">
             <input
-              className={INPUT}
+              className={`${INPUT} disabled:bg-slate-50 disabled:text-slate-500`}
               value={form.nombre_ruta}
+              disabled={!!selected.codigo_siesa}
               onChange={e => setForm(f => ({ ...f, nombre_ruta: e.target.value }))}
             />
+            {selected.codigo_siesa && (
+              <p className="text-xs text-slate-400 mt-1">
+                El nombre viene de Siesa y debe coincidir con la ruta de las OPs; cámbialo en Siesa y usa «Actualizar desde Siesa».
+              </p>
+            )}
           </Field>
           <Field label="Descripción">
             <input
@@ -566,6 +849,8 @@ function TabRutasSiesa() {
           )}
         </Modal>
       )}
+
+      {modal === 'sync' && <SyncRutasModal onClose={() => setModal(null)} />}
     </div>
   )
 }

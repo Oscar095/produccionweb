@@ -104,6 +104,11 @@ The `MODULOS` list in `backend/routers/roles.py` is the source of truth for what
 - **Frontend SSE client** (`frontend/src/api/koski_ia.ts`) uses `fetch` + `ReadableStream` (not `EventSource`, which doesn't allow `Authorization` headers). The parser tolerates `\r\n\r\n`, `\n\n`, and `\r\r` separators. The client passes `mode` in the POST body; `Chat.tsx` exposes a Rápido/Análisis toggle.
 - **Adding a tool** (3 steps in `services/koski_ia_tools.py`): write `tool_xxx(db, ...)` → register in `TOOLS` dict → add an entry to `ANTHROPIC_TOOLS` (Anthropic uses `input_schema`, not `parameters`; the description is what makes Claude decide to invoke it).
 
+### Rutas SIESA sync
+- `POST /api/config/rutas-siesa/sync` (`services/siesa_service.py`) reads `API_RUTAS_SIESA` via `connekta_consulta()` (handles `paginacion=numPag=N|tamPag=M`, rejects incomplete responses). `{aplicar:false}` = preview, `{aplicar:true, activar_nuevas}` = write.
+- Matching: `f808_id` → `codigo_siesa` (stable key); `f808_descripcion` → `nombre_ruta`. The description (not the code) is what `dbo.op_numeros.ruta_op` contains, so `nombre_ruta` must equal it exactly. First sync links existing rows by name.
+- Never deletes rows (machines reference `rutas_siesa_id`): creates, renames, or deactivates. Local `orden`/`descripcion` and local deactivations are preserved. New routes default to inactive because the Gantt shows every active route.
+
 ### Planning board (Kanban)
 - `KanbanPrioridad` table holds manual ordering per (machine, OP). Endpoints in `routers/planning.py`: `/board`, `/kanban`, `/kanban/prioridades`, `/asignaciones`, `/prioridades`, `/paradas`, `/feasibility`, `/timeline`.
 - `services/planning_engine.py` calculates weekly capacity (`get_capacidad_semana`) and feasibility (`get_feasibility`).
@@ -118,6 +123,7 @@ ANTHROPIC_API_KEY=<sk-ant-... required for Koski IA>
 KOSKI_IA_MODEL_FAST=claude-haiku-4-5-20251001   # optional, default Haiku 4.5
 KOSKI_IA_MODEL_DEEP=claude-sonnet-4-6           # optional, default Sonnet 4.6
 API_CERRAR_OPS=<URL>               # Siesa external API for closing OPs (planning router)
+API_RUTAS_SIESA=<URL>              # Siesa Connekta ejecutarconsulta koscolombia_MF_Rutas (config → "Actualizar desde Siesa")
 API_OPS_PRODUCCION=<URL>           # Siesa Connekta koscolombia_OrdenesProduccion (OPs en línea); used as-is, ending in "&paginacion"
 ConniKey=...                       # CONNI_KEY / CONNI_TOKEN also accepted
 ConniToken=...
