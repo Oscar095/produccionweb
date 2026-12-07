@@ -65,13 +65,14 @@ COLS = [c.name for c in _TABLA.columns]
 # Datos maestros opcionales: si la consulta trae alguna de estas columnas
 # (sin distinguir mayúsculas), se usa; si no, se conserva el valor anterior.
 _CAMPOS_OPCIONALES: dict[str, tuple[str, ...]] = {
-    "ext1": ("ext1", "id_ext1", "id_ext1_detalle"),
-    "ext2": ("ext2", "id_ext2", "id_ext2_detalle"),
+    "ext1": ("ext1", "id_ext1", "id_ext1_detalle", "id_extension1"),
+    "ext2": ("ext2", "id_ext2", "id_ext2_detalle", "id_extension2"),
     "lote": ("lote", "id_lote"),
     "und_medida": ("und_medida", "unidad_medida", "id_unidad_medida"),
     "id_item": ("id_item",),
-    "bodega": ("bodega", "id_bodega"),
-    "cod_barras": ("cod_barras", "codigo_barras"),
+    # bodega en la tabla es el rowid de Siesa (5, 2, 26…), igual que v851_rowid_bodega
+    "bodega": ("bodega", "id_bodega", "rowid_bodega"),
+    "cod_barras": ("cod_barras", "codigo_barras", "id_barras_principal"),
 }
 _CAMPOS_INT = {"id_item", "bodega"}
 
