@@ -6,7 +6,7 @@ export const OPS_LIVE_KEY = ['ops-live-estado'] as const
 
 /** Consultas que muestran datos de OPs y deben refrescarse cuando cambian en Siesa. */
 const CONSULTAS_DE_OPS = [
-  'orders', 'kanban', 'timeline', 'gantt', 'gantt-capacidades', 'ops-abiertas', 'kpis',
+  'orders', 'kanban', 'kanban-maquinas', 'timeline', 'gantt', 'gantt-capacidades', 'ops-abiertas', 'kpis',
 ]
 
 export function invalidarConsultasDeOps(qc: QueryClient) {

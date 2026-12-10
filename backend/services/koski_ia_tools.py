@@ -267,7 +267,8 @@ def tool_get_gantt_data(
     hoy = datetime.utcnow()
     d = _parse_dt(desde) or hoy
     h = _parse_dt(hasta) or (hoy + timedelta(days=7))
-    data = get_gantt_data(db, d, h)
+    # El análisis sí debe ver las rutas sin máquinas (OPs que nadie puede producir).
+    data = get_gantt_data(db, d, h, incluir_sin_maquinas=True)
     return {
         "desde": d.isoformat(),
         "hasta": h.isoformat(),

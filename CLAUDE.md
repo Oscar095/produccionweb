@@ -41,7 +41,7 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
 - **Database:** `backend/database.py` — parses ADO.NET `CONN_STRING_SQL` env var, builds SQLAlchemy URL for Azure SQL with `pyodbc` + ODBC Driver 18. Exports `engine`, `SessionLocal`, `get_db` and `Base`.
 - **Auth:** `backend/auth.py` — JWT (HS256, 8h expiry), bcrypt password hashing, `get_current_user` dependency, `require_roles()` factory. JWT `SECRET_KEY` must be changed in production.
 - **Models:**
-  - `backend/models/planning.py` — writable tables (`planeacion.*`): `Usuario`, `Rol`, `RolPermiso`, `Asignacion`, `ParadaProgramada`, `ResumenSemanal`, `RutaSiesa`, `KanbanPrioridad`.
+  - `backend/models/planning.py` — writable tables (`planeacion.*`): `Usuario`, `Rol`, `RolPermiso`, `Asignacion`, `ParadaProgramada`, `ResumenSemanal`, `RutaSiesa`, `KanbanPrioridad`, `MaquinaPrioridad`.
   - `backend/models/production.py` — read-only `dbo.*`: `CentroCostos`, `Maquina`, `RegistroProduccion`, `PersonalPlanta`. **`OpNumero` is NOT `dbo.op_numeros`** (the app no longer reads that table): it maps `planeacion.op_numeros_live` (same columns as the old dbo table + `estado_siesa`, `fecha_cumplida`, `pedidos`, `clientes`, `fuente` = `siesa`|`historial`, `ruta_inferida` obsolete), built only from the Siesa API by `services/ops_live.py`. `OpsLiveEstado` holds the sync status row.
   - `backend/models/maintenance.py` — read-only `dbo.*` for maintenance.
 - **Schemas:** `backend/schemas/` — Pydantic v2 models per module (`auth`, `gantt`, `production`, `planning`, `maintenance`, `reports`, `roles`, `config`, `koski_ia`).
@@ -50,6 +50,7 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
   - `gantt.py` — `/api/gantt` Gantt data assembly.
   - `production.py` — `/api/production` orders, KPIs, machines, operators, production records.
   - `planning.py` — `/api/planning` board, kanban, asignaciones, paradas, capacidad, feasibility, timeline, kanban prioridades, integration with Siesa external API for closing OPs.
+  - `kanban_maquinas.py` — `/api/planning/kanban-maquinas` Kanban por Máquina (see "Kanban por Máquina" below).
   - `maintenance.py` — `/api/maintenance` maintenance tickets.
   - `reports.py` — `/api/reports` weekly summaries (PDF via reportlab) and production reports.
   - `roles.py` — `/api/roles` dynamic role/permission CRUD. The `MODULOS` constant lists every UI module that can be permissioned.
@@ -107,12 +108,20 @@ The `MODULOS` list in `backend/routers/roles.py` is the source of truth for what
 ### Rutas SIESA sync
 - `POST /api/config/rutas-siesa/sync` (`services/siesa_service.py`) reads `API_RUTAS_SIESA` via `connekta_consulta()` (handles `paginacion=numPag=N|tamPag=M`, rejects incomplete responses). `{aplicar:false}` = preview, `{aplicar:true, activar_nuevas}` = write.
 - Matching: `f808_id` → `codigo_siesa` (stable key); `f808_descripcion` → `nombre_ruta`. The description (not the code) is what `dbo.op_numeros.ruta_op` contains, so `nombre_ruta` must equal it exactly. First sync links existing rows by name.
-- Never deletes rows (machines reference `rutas_siesa_id`): creates, renames, or deactivates. Local `orden`/`descripcion` and local deactivations are preserved. New routes default to inactive because the Gantt shows every active route.
+- Never deletes rows (machines reference `rutas_siesa_id`): creates, renames, or deactivates. Local `orden`/`descripcion` and local deactivations are preserved. New routes default to inactive. The Gantt shows only active routes that have at least one machine (`get_gantt_data(..., incluir_sin_maquinas=False)`); Koski IA's `get_gantt_data` tool passes `True` to also see routes without machines.
 
 ### Planning board (Kanban)
 - `KanbanPrioridad` table holds manual ordering per (machine, OP). Endpoints in `routers/planning.py`: `/board`, `/kanban`, `/kanban/prioridades`, `/asignaciones`, `/prioridades`, `/paradas`, `/feasibility`, `/timeline`.
 - `services/planning_engine.py` calculates weekly capacity (`get_capacidad_semana`) and feasibility (`get_feasibility`).
 - `services/working_hours.py` provides operative-hour math (Mon–Fri, weekends excluded).
+
+### Kanban por Máquina
+- Planning tab "Kanban por Máquina" (`components/KanbanMaquinas.tsx`, router `routers/kanban_maquinas.py`). One column per machine with `rutas_siesa_id`; the daily work order of each machine.
+- OPs are scheduled by hand ("+ Agregar OP" lists open OPs of the machine's route) and stored in `planeacion.asignaciones` (`prioridad` = work order, 1 = next; `fecha_inicio_plan` = when assigned, `fecha_fin_plan` from pending units / `capacidad_hora`). That table also feeds the timeline's machine column and the `sin_asignar` KPI.
+- The OP row shown is the renglón whose `ruta_op` equals the machine's route name. An OP can sit on one machine per route of its renglones, but only one machine per route: adding it to a sister machine moves it. Closed OPs (no longer `estados=1`) are hidden, not deleted.
+- Two sections: **Semiproceso** on top (machines whose `centro_costos.tipo_inv` is `IN1410K*`: Flexo, digital printers, Punching, Troquelado Chino) and **Producto terminado** below (`IN1430K*`, formación). Field `grupo` in the response.
+- `planeacion.maquina_prioridad` holds each machine's level (`normal` | `alto` | `muy_alto`, no row = normal). Within each section, columns sort available machines first, then muy alto → alto → normal, then route order. If staff is short, supervisors attend muy alto first.
+- Reads need `planeacion.ver`; every change needs `planeacion.editar` (`require_permiso`; Administrador always). `fin_estimado` per OP chains the machine's queue from now (Mon–Fri 24 h); `llega_tarde` = finishes after `f851_fecha_terminacion`.
 
 ## Environment
 

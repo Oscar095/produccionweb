@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 from pydantic import BaseModel
 
 
@@ -162,3 +162,69 @@ class CerrarMasivoOut(BaseModel):
     sin_confirmar: List[int] = []           # Siesa las aceptó, pero aún aparecen abiertas
     respuesta: Optional[Any] = None         # respuesta de Siesa al lote (si lo aceptó completo)
     sync: Optional[dict] = None   # resultado de refrescar las OPs en línea tras el cierre
+
+
+# ── Kanban por Máquina ─────────────────────────────────────────
+
+NivelPrioridad = Literal["normal", "alto", "muy_alto"]
+
+
+class MaqOpOut(BaseModel):
+    """OP programada en una máquina (el renglón de la OP que va por la ruta de la máquina)."""
+    op_docto: int
+    orden: int                                 # 1 = la siguiente a trabajar
+    item: Optional[str] = None
+    marca: Optional[str] = None
+    calibre: Optional[str] = None
+    clientes: Optional[str] = None
+    cantidad: Optional[int] = None
+    cant_consumida: Optional[int] = None
+    pendiente: int = 0
+    pct_completado: float = 0.0
+    horas: Optional[float] = None              # pendiente / capacidad de la máquina
+    fecha_entrega: Optional[datetime] = None   # f851_fecha_terminacion
+    fin_estimado: Optional[datetime] = None    # si se trabaja en este orden (Lun–Vie 24 h)
+    llega_tarde: bool = False                  # fin_estimado después de la fecha de entrega
+    completada: bool = False                   # ya produjo lo ordenado (falta cerrarla en Siesa)
+
+
+class MaqColumnaOut(BaseModel):
+    maquina_id: int
+    maquina_nombre: str
+    ruta_id: int
+    ruta_nombre: str
+    capacidad_hora: int
+    # semiproceso = impresión y troquelado (centro de costos de inventario 1410K);
+    # terminado = formación de producto terminado (1430K).
+    grupo: Literal["semiproceso", "terminado"] = "terminado"
+    estado: Optional[str] = None
+    disponible: bool = True
+    nivel: NivelPrioridad = "normal"
+    nivel_por: Optional[str] = None
+    nivel_at: Optional[datetime] = None
+    carga_horas: float = 0.0
+    sin_programar: int = 0                     # OPs abiertas de la ruta sin máquina asignada
+    ops: List[MaqOpOut] = []
+
+
+class MaqDisponibleOut(BaseModel):
+    """OP de la ruta de la máquina que se puede agregar a su programación."""
+    op_docto: int
+    item: Optional[str] = None
+    marca: Optional[str] = None
+    clientes: Optional[str] = None
+    cantidad: Optional[int] = None
+    pendiente: int = 0
+    horas: Optional[float] = None
+    fecha_entrega: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+    programada_en_id: Optional[int] = None     # otra máquina de la misma ruta donde ya está
+    programada_en: Optional[str] = None
+
+
+class MaqOpsIn(BaseModel):
+    op_doctos: List[int]
+
+
+class MaqNivelIn(BaseModel):
+    nivel: NivelPrioridad

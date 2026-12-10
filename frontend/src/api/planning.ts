@@ -50,6 +50,81 @@ export const cerrarOP = (op_docto: number) =>
 export const toggleKanbanCheck = (op_docto: number, field: string) =>
   api.patch('/api/planning/kanban/checks', { op_docto, field }).then(r => r.data)
 
+// ── Kanban por Máquina ──────────────────────────────────────────
+export type NivelPrioridad = 'normal' | 'alto' | 'muy_alto'
+
+export type MaqOp = {
+  op_docto: number
+  orden: number
+  item?: string | null
+  marca?: string | null
+  calibre?: string | null
+  clientes?: string | null
+  cantidad?: number | null
+  cant_consumida?: number | null
+  pendiente: number
+  pct_completado: number
+  horas?: number | null
+  fecha_entrega?: string | null
+  fin_estimado?: string | null
+  llega_tarde: boolean
+  completada: boolean
+}
+
+/** semiproceso = impresión y troquelado (inventario 1410K); terminado = formación (1430K). */
+export type GrupoMaquina = 'semiproceso' | 'terminado'
+
+export type MaqColumna = {
+  maquina_id: number
+  maquina_nombre: string
+  ruta_id: number
+  ruta_nombre: string
+  capacidad_hora: number
+  grupo: GrupoMaquina
+  estado?: string | null
+  disponible: boolean
+  nivel: NivelPrioridad
+  nivel_por?: string | null
+  nivel_at?: string | null
+  carga_horas: number
+  sin_programar: number
+  ops: MaqOp[]
+}
+
+export type MaqDisponible = {
+  op_docto: number
+  item?: string | null
+  marca?: string | null
+  clientes?: string | null
+  cantidad?: number | null
+  pendiente: number
+  horas?: number | null
+  fecha_entrega?: string | null
+  created_at?: string | null
+  programada_en_id?: number | null
+  programada_en?: string | null
+}
+
+const KM = '/api/planning/kanban-maquinas'
+
+export const getKanbanMaquinas = (): Promise<MaqColumna[]> =>
+  api.get(KM).then(r => r.data)
+
+export const getOpsDisponiblesMaquina = (maquina_id: number): Promise<MaqDisponible[]> =>
+  api.get(`${KM}/${maquina_id}/disponibles`).then(r => r.data)
+
+export const agregarOpsMaquina = (maquina_id: number, op_doctos: number[]): Promise<{ agregadas: number; movidas: number }> =>
+  api.post(`${KM}/${maquina_id}/ops`, { op_doctos }).then(r => r.data)
+
+export const quitarOpMaquina = (maquina_id: number, op_docto: number) =>
+  api.delete(`${KM}/${maquina_id}/ops/${op_docto}`).then(r => r.data)
+
+export const ordenarOpsMaquina = (maquina_id: number, op_doctos: number[]) =>
+  api.put(`${KM}/${maquina_id}/orden`, { op_doctos }).then(r => r.data)
+
+export const cambiarNivelMaquina = (maquina_id: number, nivel: NivelPrioridad) =>
+  api.put(`${KM}/${maquina_id}/nivel`, { nivel }).then(r => r.data)
+
 export type OpAbierta = {
   docto: number
   item?: string | null

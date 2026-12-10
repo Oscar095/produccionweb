@@ -16,12 +16,14 @@ from models import *   # registra todos los modelos con Base
 from models.planning import (
     Usuario, Asignacion, ParadaProgramada, ResumenSemanal,
     Rol, RolPermiso, RutaSiesa, KanbanPrioridad, KanbanCheck, MetaKPI, OpCierre,
+    MaquinaPrioridad,
 )
 
 from models.production import OpNumero, OpsLiveEstado
 from services import ops_live
 
 from routers import auth, gantt, production, maintenance, planning, reports, roles, config, koski_ia, indicadores, analitica
+from routers import kanban_maquinas
 
 app = FastAPI(
     title="KOS Xpress — Planeación de Producción",
@@ -70,6 +72,7 @@ app.include_router(config.router)
 app.include_router(koski_ia.router)
 app.include_router(indicadores.router)
 app.include_router(analitica.router)
+app.include_router(kanban_maquinas.router)
 
 
 @app.on_event("startup")
@@ -101,6 +104,7 @@ def startup():
             OpCierre.__table__,
             OpNumero.__table__,        # planeacion.op_numeros_live (OPs en línea)
             OpsLiveEstado.__table__,
+            MaquinaPrioridad.__table__,  # Kanban por Máquina: nivel normal/alto/muy alto
         ],
         checkfirst=True,
     )

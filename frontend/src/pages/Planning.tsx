@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import DeliveryTimeline from '../components/DeliveryTimeline'
 import CierreMasivo from '../components/CierreMasivo'
+import KanbanMaquinas from '../components/KanbanMaquinas'
 import Loading from '../components/Loading'
 
 type CheckKey = 'impresion' | 'troquelado' | 'formacion' | 'bodega'
@@ -258,11 +259,23 @@ const COLUMN_ACCENTS = [
   { bar: 'bg-cyan-400',    iconBg: 'bg-cyan-100',    iconText: 'text-cyan-600' },
 ]
 
+type TabPlaneacion = 'kanban' | 'maquinas' | 'timeline' | 'cierre'
+const TABS: TabPlaneacion[] = ['kanban', 'maquinas', 'timeline', 'cierre']
+const TAB_KEY = 'kos_planeacion_tab'
+
 export default function Planning() {
   const qc = useQueryClient()
   const [semana, setSemana] = useState(() => startOfWeek(new Date(), { weekStartsOn: 1 }))
 
-  const [tab, setTab] = useState<'kanban' | 'timeline' | 'cierre'>('kanban')
+  // Se recuerda la última pestaña (p. ej. quien abre a diario el Kanban por Máquina).
+  const [tab, setTabState] = useState<TabPlaneacion>(() => {
+    const guardada = localStorage.getItem(TAB_KEY) as TabPlaneacion | null
+    return guardada && TABS.includes(guardada) ? guardada : 'kanban'
+  })
+  const setTab = (t: TabPlaneacion) => {
+    setTabState(t)
+    localStorage.setItem(TAB_KEY, t)
+  }
   const [searchTerm, setSearchTerm] = useState('')
 
   const { data, isLoading } = useQuery({
@@ -421,6 +434,17 @@ export default function Planning() {
                 >
                   <LayoutGrid size={15} />
                   Kanban por Ruta
+                </button>
+                <button
+                  onClick={() => setTab('maquinas')}
+                  className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all ${
+                    tab === 'maquinas'
+                      ? 'bg-white text-slate-800 shadow-sm'
+                      : 'text-white/80 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <Factory size={15} />
+                  Kanban por Máquina
                 </button>
                 <button
                   onClick={() => setTab('timeline')}
@@ -621,6 +645,8 @@ export default function Planning() {
             )}
           </>
         )}
+
+        {tab === 'maquinas' && <KanbanMaquinas />}
 
         {tab === 'cierre' && <CierreMasivo />}
       </div>

@@ -205,3 +205,21 @@ class OpCierre(Base):
     cantidad         = Column(Integer)
     cant_consumida   = Column(Integer)
     registrado_at    = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class MaquinaPrioridad(Base):
+    """
+    Nivel de prioridad de una máquina en el Kanban por Máquina (normal | alto |
+    muy_alto). Si falta personal, los supervisores atienden primero las de nivel
+    muy_alto. Una fila por máquina; sin fila = normal.
+    """
+    __tablename__ = "maquina_prioridad"
+    __table_args__ = {"schema": "planeacion"}
+
+    maquina_id     = Column(Integer, ForeignKey("dbo.maquinas.Id"), primary_key=True)
+    nivel          = Column(String(10), nullable=False, default="normal")
+    actualizado_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
+                            onupdate=lambda: datetime.now(timezone.utc))
+    actualizado_por = Column(Integer, ForeignKey("planeacion.usuarios.id"))
+
+    autor = relationship("Usuario")

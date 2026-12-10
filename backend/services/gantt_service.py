@@ -52,7 +52,10 @@ def get_gantt_data(
     desde: datetime,
     hasta: datetime,
     maquina_ids: Optional[List[int]] = None,   # ignorado en este modelo
+    incluir_sin_maquinas: bool = False,
 ) -> GanttDataOut:
+    """Una fila por ruta activa. Las rutas sin máquinas asignadas no tienen capacidad
+    y se omiten (el Gantt queda más limpio), salvo con incluir_sin_maquinas=True."""
     rutas = (
         db.query(RutaSiesa)
         .filter(RutaSiesa.activo == True)  # noqa: E712
@@ -68,6 +71,9 @@ def get_gantt_data(
     maq_por_ruta: Dict[int, List[Maquina]] = {}
     for m in maquinas:
         maq_por_ruta.setdefault(m.rutas_siesa_id, []).append(m)
+
+    if not incluir_sin_maquinas:
+        rutas = [r for r in rutas if maq_por_ruta.get(r.id)]
 
     nombres_ruta = [r.nombre_ruta for r in rutas if r.nombre_ruta]
     ops_rows: List[OpNumero] = []
