@@ -120,6 +120,9 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
         .outerjoin(CentroCostos, CentroCostos.Id == Maquina.centro_costos_id)
         .all()
     )
+    # Las máquinas "No Disponible" no se programan: no salen en el tablero (sus OPs
+    # cuentan como sin máquina). Las "En Mantenimiento" sí salen, atenuadas.
+    maquinas = [f for f in maquinas if _txt(f[2]).lower() != "no disponible"]
     if not maquinas:
         return []
 

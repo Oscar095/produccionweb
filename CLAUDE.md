@@ -116,7 +116,7 @@ The `MODULOS` list in `backend/routers/roles.py` is the source of truth for what
 - `services/working_hours.py` provides operative-hour math (Mon–Fri, weekends excluded).
 
 ### Kanban por Máquina
-- Planning tab "Kanban por Máquina" (`components/KanbanMaquinas.tsx`, router `routers/kanban_maquinas.py`). One column per machine with `rutas_siesa_id`; the daily work order of each machine.
+- Planning tab "Kanban por Máquina" (`components/KanbanMaquinas.tsx`, router `routers/kanban_maquinas.py`). One column per machine with `rutas_siesa_id`, except machines in state "No Disponible" (hidden; "En Mantenimiento" ones are shown dimmed); the daily work order of each machine.
 - OPs are scheduled by hand ("+ Agregar OP" lists open OPs of the machine's route) and stored in `planeacion.asignaciones` (`prioridad` = work order, 1 = next; `fecha_inicio_plan` = when assigned, `fecha_fin_plan` from pending units / `capacidad_hora`). That table also feeds the timeline's machine column and the `sin_asignar` KPI.
 - The OP row shown is the renglón whose `ruta_op` equals the machine's route name. An OP can sit on one machine per route of its renglones, but only one machine per route: adding it to a sister machine moves it. Closed OPs (no longer `estados=1`) are hidden, not deleted.
 - Two sections: **Semiproceso** on top (machines whose `centro_costos.tipo_inv` is `IN1410K*`: Flexo, digital printers, Punching, Troquelado Chino) and **Producto terminado** below (`IN1430K*`, formación). Field `grupo` in the response.
