@@ -577,10 +577,14 @@ def get_timeline(
         .all()
     )
     asig_map: dict[int, Asignacion] = {}
+    maquinas_de_op: dict[int, list[int]] = {}   # una OP puede estar repartida en varias máquinas
     for a in asigs:
         prev = asig_map.get(a.op_docto)
         if not prev or (a.updated_at and prev.updated_at and a.updated_at > prev.updated_at):
             asig_map[a.op_docto] = a
+        lista = maquinas_de_op.setdefault(a.op_docto, [])
+        if a.maquina_id not in lista:
+            lista.append(a.maquina_id)
 
     maquinas = {m.Id: m for m in db.query(Maquina).all()}
 
@@ -597,7 +601,7 @@ def get_timeline(
         pct = round(min(consumida / cant * 100, 100), 1) if cant else 0.0
 
         a = asig_map.get(op.docto)
-        maq = maquinas.get(a.maquina_id) if a else None
+        nombres_maq = [maquinas[x].nombre for x in maquinas_de_op.get(op.docto, []) if x in maquinas]
 
         result.append({
             "asignacion_id": a.id if a else None,
@@ -605,7 +609,7 @@ def get_timeline(
             "item": op.item,
             "marca": op.marca,
             "calibre": op.ext2,
-            "maquina_nombre": maq.nombre if maq else None,
+            "maquina_nombre": " + ".join(nombres_maq) if nombres_maq else None,
             "maquina_id": a.maquina_id if a else None,
             "delivery_date": delivery.isoformat(),
             "hoy": hoy.isoformat(),

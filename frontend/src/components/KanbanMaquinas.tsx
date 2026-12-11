@@ -9,7 +9,7 @@ import { format, parseISO, differenceInCalendarDays } from 'date-fns'
 import { es } from 'date-fns/locale'
 import {
   AlertTriangle, CalendarDays, CheckCircle2, Clock, Factory, Flag, GripVertical,
-  Inbox, Layers, Loader2, Package, Plus, Search, X,
+  Inbox, Layers, Loader2, Package, Plus, Search, Split, X,
 } from 'lucide-react'
 import {
   getKanbanMaquinas, getOpsDisponiblesMaquina, agregarOpsMaquina, quitarOpMaquina,
@@ -77,6 +77,7 @@ function TarjetaOp({
     useSortable({ id: op.op_docto, disabled: !arrastrable })
   const dias = diasPara(op.fecha_entrega)
   const vencida = !op.completada && dias !== null && dias < 0
+  const repartida = op.compartida_con.length > 0
 
   let etiqueta: { texto: string; clase: string; titulo: string } | null = null
   if (op.completada) {
@@ -123,9 +124,18 @@ function TarjetaOp({
             {op.item || '—'}
             {op.marca && <span className="text-xs text-slate-500 font-normal"> · {op.marca}</span>}
           </p>
+          {repartida && (
+            <p
+              title="La OP se reparte entre las máquinas según su capacidad: cada una hace su parte al mismo tiempo"
+              className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 bg-violet-50 rounded-md px-1.5 py-0.5"
+            >
+              <Split size={10} /> Repartida con {op.compartida_con.join(', ')} · {Math.round(op.participacion)}% aquí
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-1 mt-1.5 text-[11px]">
             <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-600 rounded-md px-1.5 py-0.5" title={`Ordenadas: ${fmtNum(op.cantidad)}`}>
-              <Package size={10} /> {fmtNum(op.pendiente)} pend.
+              <Package size={10} />
+              {repartida ? `${fmtNum(op.pendiente_maquina)} de ${fmtNum(op.pendiente)} pend.` : `${fmtNum(op.pendiente)} pend.`}
             </span>
             {op.horas != null && op.horas > 0 && (
               <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-600 rounded-md px-1.5 py-0.5">
@@ -139,7 +149,9 @@ function TarjetaOp({
             </span>
             {op.fin_estimado && !op.completada && (
               <span
-                title="Fecha estimada en que termina si se trabaja en este orden (Lun–Vie, 24 h)"
+                title={repartida
+                  ? `Esta máquina termina su parte ≈ ${fmtDia(op.fin_maquina)}. La OP completa termina ≈ ${fmtDia(op.fin_estimado)}, cuando acaba la última máquina (Lun–Vie, 24 h)`
+                  : 'Fecha estimada en que termina si se trabaja en este orden (Lun–Vie, 24 h)'}
                 className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium ${
                   op.llega_tarde ? 'bg-amber-50 text-amber-800' : 'bg-emerald-50 text-emerald-700'
                 }`}
@@ -336,7 +348,7 @@ function AgregarOpsModal({
     return n
   })
   const seleccionadas = data.filter(o => sel.has(o.op_docto))   // en el orden de la lista (fecha de entrega)
-  const moviendo = seleccionadas.filter(o => o.programada_en_id).length
+  const repartiendo = seleccionadas.filter(o => o.programada_en_ids.length > 0).length
 
   return (
     <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
@@ -346,6 +358,7 @@ function AgregarOpsModal({
             <h3 className="text-lg font-semibold text-slate-800">Agregar OPs a {col.maquina_nombre}</h3>
             <p className="text-xs text-slate-500 mt-0.5">
               Ruta {col.ruta_nombre} · OPs abiertas con unidades pendientes. Se agregan al final del orden de trabajo.
+              Si una OP ya está en otra máquina, se reparte entre ambas según su capacidad y termina antes.
             </p>
           </div>
           <button onClick={onClose} disabled={mut.isPending} title="Cerrar" className="text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg p-1 transition">
@@ -387,7 +400,7 @@ function AgregarOpsModal({
                   <th className="px-2 py-2 text-left">OP</th>
                   <th className="px-2 py-2 text-left">Item</th>
                   <th className="px-2 py-2 text-right">Pendiente</th>
-                  <th className="px-2 py-2 text-right">Horas</th>
+                  <th className="px-2 py-2 text-right" title="Horas en esta máquina; si la OP se reparte, ya vienen divididas">Horas</th>
                   <th className="px-2 py-2 text-left">Entrega</th>
                   <th className="px-2 py-2 text-left">Máquina</th>
                 </tr>
@@ -427,7 +440,7 @@ function AgregarOpsModal({
                       </td>
                       <td className="px-2 py-2 whitespace-nowrap">
                         {o.programada_en
-                          ? <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-amber-100 text-amber-800" title="Si la agregas aquí, sale de esa máquina">En {o.programada_en}</span>
+                          ? <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-violet-100 text-violet-700" title="Si la agregas aquí, se reparte entre las máquinas según su capacidad">En {o.programada_en}</span>
                           : <span className="text-[11px] text-slate-400">Sin máquina</span>}
                       </td>
                     </tr>
@@ -444,7 +457,7 @@ function AgregarOpsModal({
               ? <span className="text-rose-600">No se pudieron agregar: {textoError(mut.error)}</span>
               : <>
                   <b className="text-slate-700">{seleccionadas.length}</b> seleccionada{seleccionadas.length === 1 ? '' : 's'}
-                  {moviendo > 0 && <span className="text-amber-700"> · {moviendo} se moverá{moviendo === 1 ? '' : 'n'} desde otra máquina</span>}
+                  {repartiendo > 0 && <span className="text-violet-700"> · {repartiendo} se repartirá{repartiendo === 1 ? '' : 'n'} con otra máquina</span>}
                 </>}
           </div>
           <div className="flex gap-2">
@@ -569,11 +582,18 @@ export default function KanbanMaquinas() {
       terminado: { maquinas: 0, programadas: 0, sinMaquina: 0 },
     }
     const rutasContadas = new Set<number>()   // sin_programar es por ruta: se cuenta una vez
+    const opsContadas = new Set<string>()     // una OP repartida en varias máquinas cuenta una vez
     for (const c of cols) {
       porNivel[c.nivel] += 1
       const g = grupos[c.grupo] ?? grupos.terminado
       g.maquinas += 1
-      g.programadas += c.ops.length
+      for (const o of c.ops) {
+        const clave = `${c.ruta_id}-${o.op_docto}`
+        if (!opsContadas.has(clave)) {
+          opsContadas.add(clave)
+          g.programadas += 1
+        }
+      }
       if (!rutasContadas.has(c.ruta_id)) {
         rutasContadas.add(c.ruta_id)
         g.sinMaquina += c.sin_programar

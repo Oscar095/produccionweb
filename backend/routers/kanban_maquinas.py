@@ -8,9 +8,10 @@ un nivel de prioridad (normal / alto / muy alto) en planeacion.maquina_prioridad
 si falta personal, los supervisores atienden primero las de nivel muy alto.
 
 De cada OP se muestra el renglón que va por la ruta de la máquina
-(ruta_op == nombre de la ruta). Una OP puede estar en una máquina por cada ruta
-de sus renglones (formado, impresión…), pero en una sola máquina por ruta:
-agregarla a otra máquina de la misma ruta la mueve.
+(ruta_op == nombre de la ruta). Una OP puede estar en varias máquinas de la misma
+ruta a la vez: se reparte entre ellas según su capacidad (cada una hace
+pendiente × su capacidad / capacidad total, así todas tardan pendiente / capacidad
+total) y la OP termina cuando la última acaba su parte.
 """
 from collections import defaultdict
 from datetime import datetime
@@ -33,6 +34,7 @@ from services.working_hours import add_operative_hours
 router = APIRouter(prefix="/api/planning/kanban-maquinas", tags=["planning"])
 
 NIVEL_ORDEN = {"muy_alto": 0, "alto": 1, "normal": 2}
+NO_DISPONIBLE = "no disponible"   # estado de máquina que no se programa
 
 puede_ver = require_permiso("planeacion", "puede_ver")
 puede_editar = require_permiso("planeacion", "puede_editar")
@@ -51,10 +53,6 @@ def _pendiente(op: OpNumero) -> int:
 def _pct(op: OpNumero) -> float:
     cant = op.cantidad or 0
     return round(min((op.cant_consumida or 0) / cant * 100, 100), 1) if cant else 0.0
-
-
-def _horas(pendiente: int, capacidad_hora: Optional[int]) -> Optional[float]:
-    return round(pendiente / capacidad_hora, 2) if capacidad_hora else None
 
 
 def _renglones_por_ruta(db: Session, rutas: set) -> Dict[str, Dict[int, OpNumero]]:
@@ -100,9 +98,47 @@ def _grupo(tipo_inv) -> str:
     return "semiproceso" if "1410" in _txt(tipo_inv).upper() else "terminado"
 
 
-def _fin_plan(inicio: datetime, pendiente: int, capacidad_hora: Optional[int]) -> datetime:
-    horas = _horas(pendiente, capacidad_hora)
-    return add_operative_hours(inicio, horas) if horas else inicio
+def _hermanas(db: Session, rutas_siesa_id: int) -> Dict[int, Maquina]:
+    """Máquinas de la ruta que se pueden programar (las "No Disponible" no salen en el tablero)."""
+    filas = (
+        db.query(Maquina, EstadoMaquina.estado_descripcion)
+        .outerjoin(EstadoMaquina, EstadoMaquina.Id == Maquina.estado)
+        .filter(Maquina.rutas_siesa_id == rutas_siesa_id)
+        .all()
+    )
+    return {m.Id: m for m, estado in filas if _txt(estado).lower() != NO_DISPONIBLE}
+
+
+def _horas_parte(pendiente: int, cap: int, cap_total: int) -> Optional[float]:
+    """Horas de una máquina para su parte de la OP. La parte es proporcional a su
+    capacidad (pendiente × cap / cap_total), así que tarda pendiente / cap_total."""
+    return round(pendiente / cap_total, 2) if cap and cap_total else None
+
+
+def _recalcular_fin_plan(db: Session, rutas_siesa_id: int, renglones: Dict[int, OpNumero], doctos) -> None:
+    """fecha_fin_plan de cada asignación de esas OPs en la ruta = su inicio + las horas
+    de su parte (la OP repartida entre las máquinas que la tienen)."""
+    caps = {mid: m.capacidad_hora or 0 for mid, m in _hermanas(db, rutas_siesa_id).items()}
+    filas = (
+        db.query(Asignacion)
+        .filter(
+            Asignacion.maquina_id.in_(list(caps)),
+            Asignacion.op_docto.in_(list(doctos)),
+            Asignacion.suspendida == False,  # noqa: E712
+        )
+        .all()
+    )
+    por_op: Dict[int, List[Asignacion]] = defaultdict(list)
+    for a in filas:
+        por_op[a.op_docto].append(a)
+    for docto, asigs in por_op.items():
+        op = renglones.get(docto)
+        if op is None:
+            continue
+        cap_total = sum(caps.get(a.maquina_id, 0) for a in asigs)
+        for a in asigs:
+            horas = _horas_parte(_pendiente(op), caps.get(a.maquina_id, 0), cap_total)
+            a.fecha_fin_plan = add_operative_hours(a.fecha_inicio_plan, horas) if horas else a.fecha_inicio_plan
 
 
 # ── tablero ────────────────────────────────────────────────────
@@ -122,7 +158,7 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
     )
     # Las máquinas "No Disponible" no se programan: no salen en el tablero (sus OPs
     # cuentan como sin máquina). Las "En Mantenimiento" sí salen, atenuadas.
-    maquinas = [f for f in maquinas if _txt(f[2]).lower() != "no disponible"]
+    maquinas = [f for f in maquinas if _txt(f[2]).lower() != NO_DISPONIBLE]
     if not maquinas:
         return []
 
@@ -147,31 +183,55 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
         .all()
     )
     por_maquina: Dict[int, List[Asignacion]] = defaultdict(list)
-    programadas: Dict[str, set] = defaultdict(set)     # ruta -> OPs con máquina
+    maquinas_de_op: Dict[Tuple[str, int], List[int]] = defaultdict(list)   # (ruta, OP) -> máquinas
     for a in asignaciones:
         ruta = ruta_de.get(a.maquina_id, "")
         if a.op_docto in renglones.get(ruta, {}):       # las OPs ya cerradas no se muestran
             por_maquina[a.maquina_id].append(a)
-            programadas[ruta].add(a.op_docto)
+            maquinas_de_op[(ruta, a.op_docto)].append(a.maquina_id)
+    programadas: Dict[str, set] = defaultdict(set)     # ruta -> OPs con máquina
+    for ruta, docto in maquinas_de_op:
+        programadas[ruta].add(docto)
 
+    cap_de = {m.Id: m.capacidad_hora or 0 for m, _, _, _ in maquinas}
+    nombre_de = {m.Id: _txt(m.nombre) or str(m.Id) for m, _, _, _ in maquinas}
+
+    # 1) Cola de cada máquina: horas de su parte de cada OP y cuándo la termina.
     ahora = datetime.utcnow()
-    columnas: List[MaqColumnaOut] = []
-    for m, r, estado, tipo_inv in maquinas:
+    colas: Dict[int, list] = {}
+    carga_de: Dict[int, float] = {}
+    fin_partes: Dict[Tuple[str, int], List[datetime]] = defaultdict(list)
+    for m, _, _, _ in maquinas:
         ruta = ruta_de[m.Id]
-        cap = m.capacidad_hora or 0
-        cursor = ahora
-        carga = 0.0
-        ops: List[MaqOpOut] = []
-        for orden, a in enumerate(por_maquina[m.Id], 1):
+        cap = cap_de[m.Id]
+        cursor, carga, cola = ahora, 0.0, []
+        for a in por_maquina[m.Id]:
             op = renglones[ruta][a.op_docto]
             pend = _pendiente(op)
-            horas = _horas(pend, cap)
+            con = maquinas_de_op[(ruta, a.op_docto)]
+            cap_total = sum(cap_de[x] for x in con)
+            parte = round(pend * cap / cap_total) if cap_total else pend
+            horas = _horas_parte(pend, cap, cap_total)
             fin = None
             if horas is not None:
                 if horas > 0:
                     cursor = add_operative_hours(cursor, horas)
                     carga += horas
                 fin = cursor
+                fin_partes[(ruta, a.op_docto)].append(fin)
+            cola.append((a, op, pend, parte, horas, fin, con, cap_total))
+        colas[m.Id] = cola
+        carga_de[m.Id] = carga
+
+    # 2) Tarjetas: la OP termina cuando la última máquina acaba su parte.
+    columnas: List[MaqColumnaOut] = []
+    for m, r, estado, tipo_inv in maquinas:
+        ruta = ruta_de[m.Id]
+        cap = cap_de[m.Id]
+        ops: List[MaqOpOut] = []
+        for orden, (a, op, pend, parte, horas, fin, con, cap_total) in enumerate(colas[m.Id], 1):
+            fines = fin_partes.get((ruta, a.op_docto))
+            fin_op = max(fines) if fines else None
             entrega = op.f851_fecha_terminacion
             ops.append(MaqOpOut(
                 op_docto=a.op_docto,
@@ -183,13 +243,18 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
                 cantidad=op.cantidad,
                 cant_consumida=op.cant_consumida,
                 pendiente=pend,
+                pendiente_maquina=parte,
+                participacion=round(cap / cap_total * 100, 1) if cap_total else 100.0,
+                compartida_con=[nombre_de[x] for x in con if x != m.Id],
                 pct_completado=_pct(op),
                 horas=horas,
                 fecha_entrega=entrega,
-                fin_estimado=fin,
-                llega_tarde=bool(fin and entrega and pend > 0 and fin.date() > entrega.date()),
+                fin_maquina=fin,
+                fin_estimado=fin_op,
+                llega_tarde=bool(fin_op and entrega and pend > 0 and fin_op.date() > entrega.date()),
                 completada=pend <= 0 and (op.cantidad or 0) > 0,
             ))
+        carga = carga_de[m.Id]
 
         sin_programar = sum(
             1 for d, op in renglones.get(ruta, {}).items()
@@ -225,19 +290,17 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
 @router.get("/{maquina_id}/disponibles", response_model=List[MaqDisponibleOut])
 def ops_disponibles(maquina_id: int, db: Session = Depends(get_db), _=Depends(puede_editar)):
     """OPs abiertas con unidades pendientes en la ruta de la máquina que no están
-    programadas en ella. Si ya están en otra máquina de la ruta, se indica cuál
-    (agregarlas aquí las mueve). Primero las que no tienen máquina, por fecha de entrega."""
+    programadas en ella. Si ya están en otras máquinas de la ruta, se indica cuáles:
+    agregarlas aquí reparte la OP entre todas (las horas ya vienen repartidas).
+    Primero las que no tienen máquina, por fecha de entrega."""
     maquina, ruta_obj = _maquina_y_ruta(db, maquina_id)
     ruta = _txt(ruta_obj.nombre_ruta)
     renglones = _renglones_por_ruta(db, {ruta}).get(ruta, {})
     if not renglones:
         return []
 
-    hermanas = {
-        m.Id: _txt(m.nombre)
-        for m in db.query(Maquina).filter(Maquina.rutas_siesa_id == maquina.rutas_siesa_id)
-    }
-    en_esta, en_otra = set(), {}
+    hermanas = _hermanas(db, maquina.rutas_siesa_id)
+    en_esta, en_otras = set(), defaultdict(list)
     for a in (
         db.query(Asignacion)
         .filter(
@@ -245,18 +308,21 @@ def ops_disponibles(maquina_id: int, db: Session = Depends(get_db), _=Depends(pu
             Asignacion.op_docto.in_(list(renglones)),
             Asignacion.suspendida == False,  # noqa: E712
         )
+        .order_by(Asignacion.id)
     ):
         if a.maquina_id == maquina_id:
             en_esta.add(a.op_docto)
-        else:
-            en_otra.setdefault(a.op_docto, a.maquina_id)
+        elif a.maquina_id not in en_otras[a.op_docto]:
+            en_otras[a.op_docto].append(a.maquina_id)
 
+    cap = maquina.capacidad_hora or 0
     salida = []
     for docto, op in renglones.items():
         pend = _pendiente(op)
         if docto in en_esta or pend <= 0:
             continue
-        otra = en_otra.get(docto)
+        otras = en_otras.get(docto, [])
+        cap_total = cap + sum(hermanas[x].capacidad_hora or 0 for x in otras)
         salida.append(MaqDisponibleOut(
             op_docto=docto,
             item=op.item,
@@ -264,13 +330,13 @@ def ops_disponibles(maquina_id: int, db: Session = Depends(get_db), _=Depends(pu
             clientes=op.clientes,
             cantidad=op.cantidad,
             pendiente=pend,
-            horas=_horas(pend, maquina.capacidad_hora),
+            horas=_horas_parte(pend, cap, cap_total),
             fecha_entrega=op.f851_fecha_terminacion,
             created_at=op.created_at,
-            programada_en_id=otra,
-            programada_en=hermanas.get(otra) if otra else None,
+            programada_en_ids=otras,
+            programada_en=" + ".join(_txt(hermanas[x].nombre) for x in otras) or None,
         ))
-    salida.sort(key=lambda o: (o.programada_en_id is not None, o.fecha_entrega or datetime.max, o.op_docto))
+    salida.sort(key=lambda o: (bool(o.programada_en_ids), o.fecha_entrega or datetime.max, o.op_docto))
     return salida
 
 
@@ -281,8 +347,8 @@ def agregar_ops(
     db: Session = Depends(get_db),
     _=Depends(puede_editar),
 ):
-    """Programa OPs al final del orden de trabajo de la máquina. Si alguna estaba en
-    otra máquina de la misma ruta, se mueve aquí."""
+    """Programa OPs al final del orden de trabajo de la máquina. Si alguna ya está en
+    otras máquinas de la misma ruta, queda en todas y se reparte según su capacidad."""
     maquina, ruta_obj = _maquina_y_ruta(db, maquina_id)
     ruta = _txt(ruta_obj.nombre_ruta)
     doctos = list(dict.fromkeys(body.op_doctos))
@@ -297,17 +363,14 @@ def agregar_ops(
             detail=f"Estas OPs no están abiertas en la ruta {ruta}: {', '.join(map(str, fuera))}",
         )
 
-    hermanas = [m.Id for m in db.query(Maquina.Id).filter(Maquina.rutas_siesa_id == maquina.rutas_siesa_id)]
-    ya_aqui, movidas = set(), set()
+    ya_aqui = set()
     for a in db.query(Asignacion).filter(
-        Asignacion.maquina_id.in_(hermanas), Asignacion.op_docto.in_(doctos),
+        Asignacion.maquina_id == maquina_id, Asignacion.op_docto.in_(doctos),
     ):
-        if a.maquina_id == maquina_id and not a.suspendida:
-            ya_aqui.add(a.op_docto)
+        if a.suspendida:
+            db.delete(a)          # se vuelve a programar desde cero
         else:
-            if a.maquina_id != maquina_id:
-                movidas.add(a.op_docto)
-            db.delete(a)
+            ya_aqui.add(a.op_docto)
 
     ultima = db.query(func.max(Asignacion.prioridad)).filter(
         Asignacion.maquina_id == maquina_id, Asignacion.suspendida == False,  # noqa: E712
@@ -322,12 +385,24 @@ def agregar_ops(
             op_docto=d,
             maquina_id=maquina_id,
             fecha_inicio_plan=ahora,
-            fecha_fin_plan=_fin_plan(ahora, _pendiente(renglones[d]), maquina.capacidad_hora),
+            fecha_fin_plan=ahora,         # se calcula abajo con el reparto
             prioridad=ultima,
         ))
         agregadas += 1
+    db.flush()
+    _recalcular_fin_plan(db, maquina.rutas_siesa_id, renglones, doctos)
+
+    hermanas = _hermanas(db, maquina.rutas_siesa_id)
+    repartidas = {
+        a.op_docto
+        for a in db.query(Asignacion).filter(
+            Asignacion.maquina_id.in_([x for x in hermanas if x != maquina_id]),
+            Asignacion.op_docto.in_(doctos),
+            Asignacion.suspendida == False,  # noqa: E712
+        )
+    }
     db.commit()
-    return {"ok": True, "agregadas": agregadas, "movidas": len(movidas)}
+    return {"ok": True, "agregadas": agregadas, "repartidas": len(repartidas)}
 
 
 @router.delete("/{maquina_id}/ops/{op_docto}")
@@ -337,12 +412,20 @@ def quitar_op(
     db: Session = Depends(get_db),
     _=Depends(puede_editar),
 ):
-    """Saca la OP de la programación de la máquina (la OP sigue abierta en Siesa)."""
+    """Saca la OP de la programación de la máquina (la OP sigue abierta en Siesa). Si
+    estaba repartida, las demás máquinas de la ruta se quedan con su parte."""
     quitadas = (
         db.query(Asignacion)
         .filter(Asignacion.maquina_id == maquina_id, Asignacion.op_docto == op_docto)
         .delete(synchronize_session=False)
     )
+    fila = db.query(Maquina.rutas_siesa_id, RutaSiesa.nombre_ruta).join(
+        RutaSiesa, RutaSiesa.id == Maquina.rutas_siesa_id,
+    ).filter(Maquina.Id == maquina_id).first()
+    if fila:
+        ruta = _txt(fila.nombre_ruta)
+        renglones = _renglones_por_ruta(db, {ruta}).get(ruta, {})
+        _recalcular_fin_plan(db, fila.rutas_siesa_id, renglones, [op_docto])
     db.commit()
     return {"ok": True, "quitadas": quitadas}
 

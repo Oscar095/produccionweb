@@ -179,11 +179,16 @@ class MaqOpOut(BaseModel):
     clientes: Optional[str] = None
     cantidad: Optional[int] = None
     cant_consumida: Optional[int] = None
-    pendiente: int = 0
+    pendiente: int = 0                         # pendiente de toda la OP
+    # Una OP puede estar en varias máquinas de la ruta: se reparte según su capacidad.
+    pendiente_maquina: int = 0                 # la parte de esta máquina
+    participacion: float = 100.0               # % de la OP que hace esta máquina
+    compartida_con: List[str] = []             # otras máquinas que hacen la misma OP
     pct_completado: float = 0.0
-    horas: Optional[float] = None              # pendiente / capacidad de la máquina
+    horas: Optional[float] = None              # horas de esta máquina para su parte
     fecha_entrega: Optional[datetime] = None   # f851_fecha_terminacion
-    fin_estimado: Optional[datetime] = None    # si se trabaja en este orden (Lun–Vie 24 h)
+    fin_maquina: Optional[datetime] = None     # cuándo termina esta máquina su parte
+    fin_estimado: Optional[datetime] = None    # cuándo termina la OP (la última máquina), Lun–Vie 24 h
     llega_tarde: bool = False                  # fin_estimado después de la fecha de entrega
     completada: bool = False                   # ya produjo lo ordenado (falta cerrarla en Siesa)
 
@@ -215,11 +220,11 @@ class MaqDisponibleOut(BaseModel):
     clientes: Optional[str] = None
     cantidad: Optional[int] = None
     pendiente: int = 0
-    horas: Optional[float] = None
+    horas: Optional[float] = None              # en esta máquina; si ya está en otras, ya repartida
     fecha_entrega: Optional[datetime] = None
     created_at: Optional[datetime] = None
-    programada_en_id: Optional[int] = None     # otra máquina de la misma ruta donde ya está
-    programada_en: Optional[str] = None
+    programada_en_ids: List[int] = []          # otras máquinas de la ruta donde ya está
+    programada_en: Optional[str] = None        # sus nombres ("7 OZ 2 + 7 OZ 3")
 
 
 class MaqOpsIn(BaseModel):

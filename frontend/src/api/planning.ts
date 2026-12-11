@@ -62,11 +62,15 @@ export type MaqOp = {
   clientes?: string | null
   cantidad?: number | null
   cant_consumida?: number | null
-  pendiente: number
+  pendiente: number              // de toda la OP
+  pendiente_maquina: number      // la parte de esta máquina (OP repartida según capacidad)
+  participacion: number          // % de la OP que hace esta máquina
+  compartida_con: string[]       // otras máquinas que hacen la misma OP
   pct_completado: number
-  horas?: number | null
+  horas?: number | null          // horas de esta máquina para su parte
   fecha_entrega?: string | null
-  fin_estimado?: string | null
+  fin_maquina?: string | null    // cuándo termina esta máquina su parte
+  fin_estimado?: string | null   // cuándo termina la OP (la última máquina)
   llega_tarde: boolean
   completada: boolean
 }
@@ -101,8 +105,8 @@ export type MaqDisponible = {
   horas?: number | null
   fecha_entrega?: string | null
   created_at?: string | null
-  programada_en_id?: number | null
-  programada_en?: string | null
+  programada_en_ids: number[]    // otras máquinas de la ruta donde ya está
+  programada_en?: string | null  // sus nombres
 }
 
 const KM = '/api/planning/kanban-maquinas'
@@ -113,7 +117,7 @@ export const getKanbanMaquinas = (): Promise<MaqColumna[]> =>
 export const getOpsDisponiblesMaquina = (maquina_id: number): Promise<MaqDisponible[]> =>
   api.get(`${KM}/${maquina_id}/disponibles`).then(r => r.data)
 
-export const agregarOpsMaquina = (maquina_id: number, op_doctos: number[]): Promise<{ agregadas: number; movidas: number }> =>
+export const agregarOpsMaquina = (maquina_id: number, op_doctos: number[]): Promise<{ agregadas: number; repartidas: number }> =>
   api.post(`${KM}/${maquina_id}/ops`, { op_doctos }).then(r => r.data)
 
 export const quitarOpMaquina = (maquina_id: number, op_docto: number) =>
