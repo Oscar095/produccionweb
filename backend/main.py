@@ -16,11 +16,11 @@ from models import *   # registra todos los modelos con Base
 from models.planning import (
     Usuario, Asignacion, ParadaProgramada, ResumenSemanal,
     Rol, RolPermiso, RutaSiesa, KanbanPrioridad, KanbanCheck, MetaKPI, OpCierre,
-    MaquinaPrioridad,
+    MaquinaPrioridad, CierreAutoCorrida, CierreAutoOp,
 )
 
 from models.production import OpNumero, OpsLiveEstado
-from services import ops_live
+from services import cierre_auto, ops_live
 
 from routers import auth, gantt, production, maintenance, planning, reports, roles, config, koski_ia, indicadores, analitica
 from routers import kanban_maquinas
@@ -105,6 +105,8 @@ def startup():
             OpNumero.__table__,        # planeacion.op_numeros_live (OPs en línea)
             OpsLiveEstado.__table__,
             MaquinaPrioridad.__table__,  # Kanban por Máquina: nivel normal/alto/muy alto
+            CierreAutoCorrida.__table__,  # cierre automático diario de OPs: corridas
+            CierreAutoOp.__table__,       #   y resultado por OP
         ],
         checkfirst=True,
     )
@@ -289,6 +291,17 @@ async def iniciar_ops_live():
     if not os.getenv("API_OPS_PRODUCCION"):
         print("[startup] WARNING: API_OPS_PRODUCCION no está configurada — las OPs no se actualizarán (la tabla planeacion.op_numeros_live queda como está).")
     tarea = asyncio.create_task(ops_live.bucle_sincronizacion())
+    _tareas_fondo.add(tarea)
+    tarea.add_done_callback(_tareas_fondo.discard)
+
+    # Cierre automático diario de OPs con pendiente < CIERRE_AUTO_UMBRAL_PCT.
+    logging.getLogger("cierre_auto").setLevel(logging.INFO)
+    if cierre_auto.activo():
+        print(f"[startup] cierre automático de OPs: todos los días {cierre_auto.hora():%H:%M} (Colombia), "
+              f"pendiente < {cierre_auto.umbral_pct():g} %")
+    else:
+        print("[startup] cierre automático de OPs DESACTIVADO (CIERRE_AUTO_ACTIVO=0)")
+    tarea = asyncio.create_task(cierre_auto.bucle_cierre_auto())
     _tareas_fondo.add(tarea)
     tarea.add_done_callback(_tareas_fondo.discard)
 

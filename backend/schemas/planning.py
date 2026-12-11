@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, List, Literal, Optional
 from pydantic import BaseModel
 
@@ -162,6 +162,59 @@ class CerrarMasivoOut(BaseModel):
     sin_confirmar: List[int] = []           # Siesa las aceptó, pero aún aparecen abiertas
     respuesta: Optional[Any] = None         # respuesta de Siesa al lote (si lo aceptó completo)
     sync: Optional[dict] = None   # resultado de refrescar las OPs en línea tras el cierre
+
+
+# ── Cierre automático diario ───────────────────────────────────
+
+class CierreAutoCandidataOut(BaseModel):
+    """OP abierta que hoy cumple la regla (pendiente < umbral % de la cantidad)."""
+    docto: int
+    item: Optional[str] = None
+    marca: Optional[str] = None
+    ruta_op: Optional[str] = None
+    f851_fecha_terminacion: Optional[datetime] = None
+    cantidad: int
+    cant_consumida: int
+    pendiente: int
+    pct_pendiente: float
+    pct_avance: float
+
+
+class CierreAutoOpOut(BaseModel):
+    op_docto: int
+    item: Optional[str] = None
+    marca: Optional[str] = None
+    cantidad: Optional[int] = None
+    cant_consumida: Optional[int] = None
+    pct_pendiente: Optional[float] = None
+    resultado: str                # enviada | cerrada | fallida | sin_confirmar
+    error: Optional[str] = None
+
+
+class CierreAutoCorridaOut(BaseModel):
+    id: int
+    dia: date
+    disparador: str               # programado | manual
+    usuario: Optional[str] = None
+    inicio: datetime
+    fin: Optional[datetime] = None
+    estado: str                   # en_curso | ok | parcial | error
+    umbral_pct: float
+    candidatas: int
+    cerradas: int
+    fallidas: int
+    sin_confirmar: int
+    error: Optional[str] = None
+    ops: List[CierreAutoOpOut] = []
+
+
+class CierreAutoEstadoOut(BaseModel):
+    activo: bool
+    hora: str                     # HH:MM, hora Colombia
+    umbral_pct: float
+    proxima_ejecucion: Optional[datetime] = None
+    candidatas: List[CierreAutoCandidataOut] = []
+    corridas: List[CierreAutoCorridaOut] = []
 
 
 # ── Kanban por Máquina ─────────────────────────────────────────

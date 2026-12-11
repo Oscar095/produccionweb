@@ -8,6 +8,7 @@ import {
 } from 'lucide-react'
 import { getOpsAbiertas, cerrarOPsMasivo, resumenCierreMasivo, OpAbierta } from '../api/planning'
 import { invalidarConsultasDeOps, OPS_LIVE_KEY } from '../hooks/useOpsLive'
+import CierreAutomatico from './CierreAutomatico'
 
 type SortKey =
   | 'docto' | 'item' | 'marca' | 'ruta_op'
@@ -132,6 +133,7 @@ export default function CierreMasivo() {
 
   return (
     <div className="max-w-full mx-auto px-6 -mt-4">
+      <CierreAutomatico />
       <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
         <div className="p-4 border-b border-slate-200 flex items-center justify-between flex-wrap gap-3">
           <div className="flex items-center gap-2">

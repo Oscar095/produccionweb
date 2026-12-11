@@ -62,6 +62,8 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
   - `report_service.py` — weekly summary + PDF generation (reportlab).
   - `working_hours.py` — operative-hour math; plant runs 24h Mon–Fri, weekends excluded.
   - `ops_live.py` — **OPs en línea, solo API**. Rebuilds `planeacion.op_numeros_live` from the Siesa Connekta query `API_OPS_PRODUCCION` (`koscolombia_OrdenesProduccion`: one row per OP renglón with state, quantities, dates, `ruta_op`, pedidos, clientes). `dbo.op_numeros` (ETL, ~15 min delay, 2000-row cap) is no longer read. Match key per row: docto + tipo_inv + item; a matched row keeps its `Id` and any master data the API lacks (`ext1`, `ext2`, `lote`, `und_medida`, `id_item`, `bodega`, `cod_barras` — taken from the API automatically if the query adds columns with those names). New rows get `Id` = 1_000_000_000 + docto*100 + n. `created_at` = the OP's `Fecha_docto`. OPs that drop out of the API (closed/annulled in Siesa) are kept as history (`fuente='historial'`, `estados=3`, `estado_siesa='Cerrado'`) for `OPS_LIVE_RETENCION_DIAS`. A response with < 50% of the previous OPs is rejected unless the next one confirms it; if Siesa fails the table stays as is. Writes are a row diff (fast_executemany), guarded by `sp_getapplock` for multi-worker safety. Runs at startup, every `OPS_LIVE_INTERVALO_SEG` while the app has `/api` traffic (pauses after `OPS_LIVE_INACTIVIDAD_SEG` idle), right after `cerrar-op`/`cerrar-ops-masivo`, and on `POST /api/production/ops-live/sync`. Status: `GET /api/production/ops-live/estado`.
+  - `cierre_ops.py` — closing OPs in Siesa (`API_CERRAR_OPS`): `cerrar_en_siesa(doctos)` sends the batch, falls back to one-by-one if Siesa rejects it, then syncs and confirms. Used by `cerrar-ops-masivo` and by `cierre_auto.py`.
+  - `cierre_auto.py` — daily automatic OP closing (see "Cierre automático de OPs" below).
   - `koski_ia_service.py` — Anthropic Claude agentic loop (anthropic SDK) with hybrid model (Haiku fast / Sonnet deep) and the `gerente-procesos` skill embedded in a cacheable system block.
   - `koski_ia_tools.py` — tool implementations + `ANTHROPIC_TOOLS` exposed to Claude (input_schema format).
 
@@ -116,6 +118,12 @@ The `MODULOS` list in `backend/routers/roles.py` is the source of truth for what
 - `services/planning_engine.py` calculates weekly capacity (`get_capacidad_semana`) and feasibility (`get_feasibility`).
 - `services/working_hours.py` provides operative-hour math (Mon–Fri, weekends excluded).
 
+### Cierre automático de OPs
+- `services/cierre_auto.py`, background task started in `main.py`. Every day at `CIERRE_AUTO_HORA` (07:00, Colombia UTC−5) it closes in Siesa the open finished-product OPs (`estados=1`, renglón `IN1430K.EX`, same set as Cierre Masivo) with `cantidad − cant_consumida < CIERRE_AUTO_UMBRAL_PCT % × cantidad` (10 %; includes over-produced ones; if an OP has several product renglones, all must qualify).
+- Each run: syncs OPs from Siesa first (if that fails, closes nothing → `error`), picks candidates, calls `cierre_ops.cerrar_en_siesa`, and logs the run in `planeacion.cierre_auto_corridas` + per-OP result in `planeacion.cierre_auto_ops` (`cerrada` | `fallida` with Siesa's message | `sin_confirmar`).
+- Exactly once per day across workers/instances/local dev on the same DB: `sp_getapplock('kos_cierre_auto')` + a check for today's `programado` run inside the lock. If the app was down at 07:00 it runs at the next startup that day (enable Azure "Always On"). A run in `error` (nothing closed) retries every 15 min, max 4 per day; `ok`/`parcial` count as done.
+- UI: panel at the top of Planeación → Cierre Masivo (`components/CierreAutomatico.tsx`): schedule, OPs that qualify now, run history, "Ejecutar ahora" (manual run, does not replace the scheduled one). Endpoints: `GET /api/planning/cierre-auto`, `POST /api/planning/cierre-auto/ejecutar` (permission `cerrar_op`).
+
 ### Kanban por Máquina
 - Planning tab "Kanban por Máquina" (`components/KanbanMaquinas.tsx`, router `routers/kanban_maquinas.py`). One column per machine with `rutas_siesa_id`, except machines in state "No Disponible" (hidden; "En Mantenimiento" ones are shown dimmed); the daily work order of each machine.
 - OPs are scheduled by hand ("+ Agregar OP" lists open OPs of the machine's route) and stored in `planeacion.asignaciones` (`prioridad` = work order, 1 = next; `fecha_inicio_plan` = when assigned, `fecha_fin_plan` from pending units / `capacidad_hora`). That table also feeds the timeline's machine column and the `sin_asignar` KPI.
@@ -140,6 +148,9 @@ ConniToken=...
 OPS_LIVE_INTERVALO_SEG=60          # optional: background sync interval
 OPS_LIVE_INACTIVIDAD_SEG=900       # optional: stop syncing after this long without /api requests
 OPS_LIVE_RETENCION_DIAS=365        # optional: days to keep OPs that no longer appear in the API (closed), from fecha cumplida/terminación
+CIERRE_AUTO_ACTIVO=1               # optional: 0 turns off the daily automatic OP closing (set it in local dev if prod should be the only one closing)
+CIERRE_AUTO_HORA=07:00             # optional: time of the daily run, Colombia time
+CIERRE_AUTO_UMBRAL_PCT=10          # optional: close OPs whose pending quantity is below this % of the ordered one (capped at 50)
 ```
 
 Frontend env files:

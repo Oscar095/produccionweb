@@ -156,6 +156,67 @@ export type CerrarMasivoResp = {
 export const cerrarOPsMasivo = (op_doctos: number[]): Promise<CerrarMasivoResp> =>
   api.post('/api/planning/cerrar-ops-masivo', { op_doctos }).then(r => r.data)
 
+// ── Cierre automático diario ───────────────────────────────────
+
+/** OP abierta que hoy cumple la regla del cierre automático (pendiente < umbral %). */
+export type CierreAutoCandidata = {
+  docto: number
+  item?: string | null
+  marca?: string | null
+  ruta_op?: string | null
+  f851_fecha_terminacion?: string | null
+  cantidad: number
+  cant_consumida: number
+  pendiente: number
+  pct_pendiente: number
+  pct_avance: number
+}
+
+export type CierreAutoResultado = 'enviada' | 'cerrada' | 'fallida' | 'sin_confirmar'
+export type CierreAutoEstadoCorrida = 'en_curso' | 'ok' | 'parcial' | 'error'
+
+export type CierreAutoCorrida = {
+  id: number
+  dia: string
+  disparador: 'programado' | 'manual'
+  usuario?: string | null
+  inicio: string
+  fin?: string | null
+  estado: CierreAutoEstadoCorrida
+  umbral_pct: number
+  candidatas: number
+  cerradas: number
+  fallidas: number
+  sin_confirmar: number
+  error?: string | null
+  ops: Array<{
+    op_docto: number
+    item?: string | null
+    marca?: string | null
+    cantidad?: number | null
+    cant_consumida?: number | null
+    pct_pendiente?: number | null
+    resultado: CierreAutoResultado
+    error?: string | null
+  }>
+}
+
+export type CierreAutoEstado = {
+  activo: boolean
+  hora: string                       // HH:MM, hora Colombia
+  umbral_pct: number
+  proxima_ejecucion?: string | null
+  candidatas: CierreAutoCandidata[]
+  corridas: CierreAutoCorrida[]      // más reciente primero
+}
+
+export const getCierreAuto = (): Promise<CierreAutoEstado> =>
+  api.get('/api/planning/cierre-auto').then(r => r.data)
+
+/** Ejecuta ya el cierre automático (sincroniza con Siesa, cierra las que cumplen y confirma). */
+export const ejecutarCierreAuto = (): Promise<CierreAutoCorrida> =>
+  api.post('/api/planning/cierre-auto/ejecutar').then(r => r.data)
+
 /** Mensaje para el usuario y OPs que conviene dejar seleccionadas (las que no se cerraron). */
 export function resumenCierreMasivo(r: CerrarMasivoResp): { mensaje: string; pendientes: number[] } {
   const confirmado = r.sync?.ok === true

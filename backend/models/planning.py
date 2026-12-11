@@ -3,7 +3,7 @@ Modelos SQLAlchemy para tablas NUEVAS en esquema planeacion.*.
 Estas son las únicas tablas que la plataforma escribe.
 """
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, DateTime, Boolean, ForeignKey, Text, UniqueConstraint, Float, Date
+from sqlalchemy import Column, Integer, String, Unicode, DateTime, Boolean, ForeignKey, Text, UniqueConstraint, Float, Date
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -223,3 +223,49 @@ class MaquinaPrioridad(Base):
     actualizado_por = Column(Integer, ForeignKey("planeacion.usuarios.id"))
 
     autor = relationship("Usuario")
+
+
+class CierreAutoCorrida(Base):
+    """
+    Una ejecución del cierre automático de OPs (services/cierre_auto.py): la
+    programada de cada día (disparador='programado') o una manual desde la app.
+    """
+    __tablename__ = "cierre_auto_corridas"
+    __table_args__ = {"schema": "planeacion"}
+
+    id            = Column(Integer, primary_key=True)
+    dia           = Column(Date, nullable=False, index=True)        # día en hora Colombia
+    disparador    = Column(String(20), nullable=False)              # programado | manual
+    usuario_id    = Column(Integer, ForeignKey("planeacion.usuarios.id"))   # quien la lanzó (manual)
+    inicio        = Column(DateTime, nullable=False)                # UTC
+    fin           = Column(DateTime)                                # UTC
+    estado        = Column(String(20), nullable=False)              # en_curso | ok | parcial | error
+    umbral_pct    = Column(Float, nullable=False)                   # pendiente < umbral % de la cantidad
+    candidatas    = Column(Integer, nullable=False, default=0)
+    cerradas      = Column(Integer, nullable=False, default=0)
+    fallidas      = Column(Integer, nullable=False, default=0)
+    sin_confirmar = Column(Integer, nullable=False, default=0)
+    error         = Column(Unicode(1000))
+
+    usuario = relationship("Usuario")
+    ops = relationship("CierreAutoOp", back_populates="corrida",
+                       cascade="all, delete-orphan", order_by="CierreAutoOp.op_docto")
+
+
+class CierreAutoOp(Base):
+    """OP que el cierre automático envió a cerrar y qué respondió Siesa."""
+    __tablename__ = "cierre_auto_ops"
+    __table_args__ = {"schema": "planeacion"}
+
+    id             = Column(Integer, primary_key=True)
+    corrida_id     = Column(Integer, ForeignKey("planeacion.cierre_auto_corridas.id"), nullable=False, index=True)
+    op_docto       = Column(Integer, nullable=False, index=True)
+    item           = Column(Unicode(300))
+    marca          = Column(Unicode(200))
+    cantidad       = Column(Integer)
+    cant_consumida = Column(Integer)
+    pct_pendiente  = Column(Float)                                  # 0 si ya se produjo todo o más
+    resultado      = Column(String(20), nullable=False)             # enviada | cerrada | fallida | sin_confirmar
+    error          = Column(Unicode(1000))                          # mensaje de Siesa si falló
+
+    corrida = relationship("CierreAutoCorrida", back_populates="ops")
