@@ -8,8 +8,9 @@ import {
 } from 'lucide-react'
 import PlanningLogo from './PlanningLogo'
 import { useOpsLiveWatcher } from '../hooks/useOpsLive'
+import { KOSKI_IA } from '../config/features'
 
-const NAV = [
+const NAV_TODOS = [
   { to: '/dashboard',      label: 'Dashboard',               Icon: LayoutDashboard, modulo: 'dashboard' },
   { to: '/gantt',          label: 'Gantt',                   Icon: GitBranch,       modulo: 'gantt' },
   { to: '/orders',         label: 'Registros de Producción', Icon: PackageSearch,   modulo: 'ordenes' },
@@ -21,6 +22,8 @@ const NAV = [
   { to: '/usuarios',       label: 'Usuarios',                Icon: Users,           modulo: 'usuarios' },
   { to: '/configuracion',  label: 'Configuración',           Icon: Settings,        modulo: 'configuracion' },
 ]
+
+const NAV = NAV_TODOS.filter(({ modulo }) => KOSKI_IA || modulo !== 'koski_ia')
 
 function getInitialBanner(): boolean {
   try {

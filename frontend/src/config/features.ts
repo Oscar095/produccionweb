@@ -11,3 +11,6 @@ export const CAPTURA_PRODUCCION = false
 
 /** Crear tickets, cambiar su estado y agregar entradas de bitácora (Mantenimiento). */
 export const CAPTURA_MANTENIMIENTO = false
+
+/** Asistente Koski IA (menú "Koski IA" y ruta /chat). El backend /api/chat sigue en su lugar. */
+export const KOSKI_IA = false

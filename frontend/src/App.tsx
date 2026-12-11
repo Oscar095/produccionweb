@@ -14,6 +14,7 @@ import Configuracion from './pages/Configuracion'
 import Chat from './pages/Chat'
 import Indicadores from './pages/Indicadores'
 import KioskTV from './pages/KioskTV'
+import { KOSKI_IA } from './config/features'
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 60_000, retry: 1 } },
@@ -46,7 +47,9 @@ export default function App() {
           <Route path="/orders"      element={<ProtectedRoute><Orders /></ProtectedRoute>} />
           <Route path="/usuarios"        element={<ProtectedRoute><Usuarios /></ProtectedRoute>} />
           <Route path="/configuracion"   element={<ProtectedRoute><Configuracion /></ProtectedRoute>} />
-          <Route path="/chat"            element={<ProtectedRoute><Chat /></ProtectedRoute>} />
+          <Route path="/chat"            element={KOSKI_IA
+            ? <ProtectedRoute><Chat /></ProtectedRoute>
+            : <Navigate to="/dashboard" replace />} />
           <Route path="/indicadores"     element={<ProtectedRoute><Indicadores /></ProtectedRoute>} />
           <Route path="/tv"              element={<KioskRoute><KioskTV /></KioskRoute>} />
           <Route path="*"            element={<Navigate to="/dashboard" replace />} />
