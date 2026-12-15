@@ -19,6 +19,7 @@ import {
 } from '../api/planning'
 import { useAuthStore, usePermiso } from '../store/auth'
 import Loading from './Loading'
+import TextoDesplazable from './TextoDesplazable'
 
 const KANBAN_MAQUINAS_KEY = ['kanban-maquinas'] as const
 
@@ -123,10 +124,17 @@ function TarjetaOp({
               </span>
             )}
           </div>
-          <p className="text-sm font-medium text-slate-800 truncate" title={op.item ?? ''}>
+          <TextoDesplazable
+            className="text-sm font-medium text-slate-800"
+            title={[op.item, op.marca].filter(Boolean).join(' · ')}
+          >
             {op.item || '—'}
-            {op.marca && <span className="text-xs text-slate-500 font-normal"> · {op.marca}</span>}
-          </p>
+            {op.marca && (
+              <span className="text-xs text-slate-500 font-normal">
+                <span className="mx-1.5 text-slate-300">·</span>{op.marca}
+              </span>
+            )}
+          </TextoDesplazable>
           {repartida && (
             <p
               title="La OP se reparte entre las máquinas según su capacidad: cada una hace su parte al mismo tiempo"
