@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  DndContext, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent,
+  DndContext, closestCenter, MouseSensor, TouchSensor, useSensor, useSensors,
+  type DragEndEvent, type DragStartEvent,
 } from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
@@ -88,7 +89,9 @@ function TarjetaOp({
     etiqueta = { texto: 'No alcanza', clase: 'bg-amber-100 text-amber-800', titulo: 'Con este orden de trabajo termina después de la fecha de entrega' }
   }
 
-  // Toda la tarjeta se arrastra (el arrastre empieza tras mover 6 px, así los clics siguen funcionando).
+  // Toda la tarjeta se arrastra. Con mouse, el arrastre empieza tras mover 6 px (los clics siguen
+  // funcionando). En pantalla táctil hay que mantenerla presionada: deslizar el dedo de una vez
+  // desplaza la lista (por eso touch-manipulation y no touch-none).
   return (
     <div
       ref={setNodeRef}
@@ -98,7 +101,7 @@ function TarjetaOp({
       className={`rounded-xl border p-2.5 shadow-sm transition-shadow ${
         vencida ? 'bg-rose-50/60 border-rose-200' : 'bg-white border-slate-200'
       } ${isDragging ? 'ring-2 ring-blue-400 shadow-lg' : 'hover:shadow-md'} ${
-        arrastrable ? 'cursor-grab active:cursor-grabbing select-none touch-none' : ''
+        arrastrable ? 'cursor-grab active:cursor-grabbing select-none touch-manipulation [-webkit-touch-callout:none]' : ''
       }`}
     >
       <div className="flex items-start gap-2">
@@ -169,7 +172,8 @@ function TarjetaOp({
         {puedeEditar && (
           <button
             type="button"
-            onPointerDown={e => e.stopPropagation()}
+            onMouseDown={e => e.stopPropagation()}
+            onTouchStart={e => e.stopPropagation()}
             onClick={onQuitar}
             title="Quitar de esta máquina"
             className="text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-md p-0.5 transition-colors"
@@ -226,7 +230,16 @@ function ColumnaMaquina({
   onOrden: (doctos: number[]) => void
 }) {
   const cfg = NIVELES[col.nivel]
-  const sensores = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }))
+  // Mouse: arrastra al mover 6 px. Táctil: arrastra solo tras mantener presionado 250 ms sin mover
+  // el dedo más de 8 px; si el dedo se mueve antes, es scroll normal.
+  const sensores = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
+  )
+  // Vibración corta (Android) para avisar que la OP ya quedó "agarrada".
+  const onDragStart = ({ activatorEvent }: DragStartEvent) => {
+    if (activatorEvent.type === 'touchstart') navigator.vibrate?.(25)
+  }
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return
     const desde = col.ops.findIndex(o => o.op_docto === active.id)
@@ -285,7 +298,7 @@ function ColumnaMaquina({
           )}
         </div>
 
-        <DndContext sensors={sensores} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+        <DndContext sensors={sensores} collisionDetection={closestCenter} onDragStart={onDragStart} onDragEnd={onDragEnd}>
           <SortableContext items={ops.map(o => o.op_docto)} strategy={verticalListSortingStrategy}>
             <div className="space-y-2 flex-1 max-h-[480px] overflow-y-auto pr-1 -mr-1">
               {ops.map(op => (
@@ -687,6 +700,11 @@ export default function KanbanMaquinas() {
             <b className="text-slate-700">{resumen.programadas}</b> OPs programadas · <b className="text-slate-700">{resumen.sinMaquina}</b> sin máquina
           </span>
           {puedeEditar && q && <span className="text-amber-700">Para cambiar el orden arrastrando, borra la búsqueda.</span>}
+          {puedeEditar && !q && (
+            <span className="hidden [@media(pointer:coarse)]:inline">
+              Para cambiar el orden, mantén presionada una OP y muévela; deslizar solo desplaza la lista.
+            </span>
+          )}
           {!puedeEditar && (
             <span className="text-slate-400" title="Se asigna en Usuarios → Roles">
               Solo lectura: para agregar OPs y poner prioridades se necesita el permiso Planeación → Editar.
