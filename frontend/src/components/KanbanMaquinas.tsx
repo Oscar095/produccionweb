@@ -10,11 +10,11 @@ import { format, parseISO, differenceInCalendarDays } from 'date-fns'
 import { es } from 'date-fns/locale'
 import {
   AlertTriangle, CalendarDays, CheckCircle2, Clock, Factory, Flag, GripVertical,
-  Inbox, Layers, Loader2, Package, Plus, Search, Split, X,
+  Inbox, Layers, Loader2, Package, Plus, Scissors, Search, Split, X,
 } from 'lucide-react'
 import {
   getKanbanMaquinas, getOpsDisponiblesMaquina, agregarOpsMaquina, quitarOpMaquina,
-  ordenarOpsMaquina, cambiarNivelMaquina,
+  ordenarOpsMaquina, cambiarNivelMaquina, ponerParcialOp, quitarParcialOp,
   type GrupoMaquina, type MaqColumna, type MaqOp, type NivelPrioridad,
 } from '../api/planning'
 import { useAuthStore, usePermiso } from '../store/auth'
@@ -68,22 +68,34 @@ const textoError = (err: unknown) => {
 // ── Tarjeta de OP ──────────────────────────────────────────────
 
 function TarjetaOp({
-  op, arrastrable, puedeEditar, onQuitar,
+  op, arrastrable, puedeEditar, onQuitar, onParcial,
 }: {
   op: MaqOp
   arrastrable: boolean
   puedeEditar: boolean
   onQuitar: () => void
+  onParcial: () => void
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
     useSortable({ id: op.op_docto, disabled: !arrastrable })
   const dias = diasPara(op.fecha_entrega)
-  const vencida = !op.completada && dias !== null && dias < 0
+  const cumplido = op.parcial_cumplido && !op.completada
+  const vencida = !op.completada && !cumplido && dias !== null && dias < 0
   const repartida = op.compartida_con.length > 0
+  const enParcial = op.parcial != null && !op.parcial_cumplido && !op.completada
+  const pctParcial = enParcial && op.parcial
+    ? Math.min(((op.parcial_producido ?? 0) / op.parcial) * 100, 100)
+    : 0
 
   let etiqueta: { texto: string; clase: string; titulo: string } | null = null
   if (op.completada) {
     etiqueta = { texto: 'Producida', clase: 'bg-emerald-100 text-emerald-700', titulo: 'Ya produjo lo ordenado: falta cerrarla en Siesa' }
+  } else if (cumplido) {
+    etiqueta = {
+      texto: 'Parcial cumplido',
+      clase: 'bg-emerald-100 text-emerald-700',
+      titulo: `Ya se produjo el parcial de ${fmtNum(op.parcial)} u. A la OP le faltan ${fmtNum(op.pendiente)} u.: ponle otro parcial o quítalo para programar el resto.`,
+    }
   } else if (vencida) {
     etiqueta = { texto: 'Vencida', clase: 'bg-rose-100 text-rose-700', titulo: `La fecha de entrega pasó hace ${-dias!} día(s)` }
   } else if (op.llega_tarde) {
@@ -100,7 +112,8 @@ function TarjetaOp({
       style={{ transform: CSS.Transform.toString(transform), transition, opacity: isDragging ? 0.5 : 1 }}
       title={op.clientes ? `Cliente: ${op.clientes}` : undefined}
       className={`rounded-xl border p-2.5 shadow-sm transition-shadow ${
-        vencida ? 'bg-rose-50/60 border-rose-200' : 'bg-white border-slate-200'
+        cumplido ? 'bg-slate-50 border-dashed border-slate-300'
+          : vencida ? 'bg-rose-50/60 border-rose-200' : 'bg-white border-slate-200'
       } ${isDragging ? 'ring-2 ring-blue-400 shadow-lg' : 'hover:shadow-md'} ${
         arrastrable ? 'cursor-grab active:cursor-grabbing select-none touch-manipulation [-webkit-touch-callout:none]' : ''
       }`}
@@ -144,9 +157,20 @@ function TarjetaOp({
             </p>
           )}
           <div className="flex flex-wrap items-center gap-1 mt-1.5 text-[11px]">
+            {enParcial && (
+              <span
+                title={`Se programa solo este parcial: ${fmtNum(op.parcial_producido)} de ${fmtNum(op.parcial)} producidas desde que se puso. A la OP le faltan ${fmtNum(op.pendiente)} en total.`}
+                className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 font-medium rounded-md px-1.5 py-0.5"
+              >
+                <Scissors size={10} /> Parcial {fmtNum(op.parcial)} · faltan {fmtNum(op.a_producir)}
+                {repartida && ` (aquí ${fmtNum(op.pendiente_maquina)})`}
+              </span>
+            )}
             <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-600 rounded-md px-1.5 py-0.5" title={`Ordenadas: ${fmtNum(op.cantidad)}`}>
               <Package size={10} />
-              {repartida ? `${fmtNum(op.pendiente_maquina)} de ${fmtNum(op.pendiente)} pend.` : `${fmtNum(op.pendiente)} pend.`}
+              {op.parcial != null && !op.completada
+                ? `${fmtNum(op.pendiente)} pend. OP`
+                : repartida ? `${fmtNum(op.pendiente_maquina)} de ${fmtNum(op.pendiente)} pend.` : `${fmtNum(op.pendiente)} pend.`}
             </span>
             {op.horas != null && op.horas > 0 && (
               <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-600 rounded-md px-1.5 py-0.5">
@@ -171,23 +195,48 @@ function TarjetaOp({
               </span>
             )}
           </div>
-          {op.pct_completado > 0 && (
+          {enParcial ? (
+            <div
+              className="mt-2 h-1.5 bg-indigo-100 rounded-full overflow-hidden"
+              title={`Parcial: ${fmtNum(op.parcial_producido)} de ${fmtNum(op.parcial)} producidas`}
+            >
+              <div className="h-full bg-indigo-500 rounded-full" style={{ width: `${pctParcial}%` }} />
+            </div>
+          ) : op.pct_completado > 0 && (
             <div className="mt-2 h-1.5 bg-slate-100 rounded-full overflow-hidden" title={`${op.pct_completado}% producido`}>
               <div className="h-full bg-blue-500 rounded-full" style={{ width: `${op.pct_completado}%` }} />
             </div>
           )}
         </div>
         {puedeEditar && (
-          <button
-            type="button"
-            onMouseDown={e => e.stopPropagation()}
-            onTouchStart={e => e.stopPropagation()}
-            onClick={onQuitar}
-            title="Quitar de esta máquina"
-            className="text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-md p-0.5 transition-colors"
-          >
-            <X size={14} />
-          </button>
+          <div className="flex flex-col gap-0.5 shrink-0">
+            <button
+              type="button"
+              onMouseDown={e => e.stopPropagation()}
+              onTouchStart={e => e.stopPropagation()}
+              onClick={onQuitar}
+              title="Quitar de esta máquina"
+              className="text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-md p-0.5 transition-colors"
+            >
+              <X size={14} />
+            </button>
+            {!op.completada && (
+              <button
+                type="button"
+                onMouseDown={e => e.stopPropagation()}
+                onTouchStart={e => e.stopPropagation()}
+                onClick={onParcial}
+                title={op.parcial != null ? 'Cambiar o quitar el parcial' : 'Programar solo un parcial de la OP'}
+                className={`rounded-md p-0.5 transition-colors ${
+                  op.parcial != null
+                    ? 'text-indigo-500 hover:text-indigo-700 hover:bg-indigo-50'
+                    : 'text-slate-300 hover:text-indigo-600 hover:bg-indigo-50'
+                }`}
+              >
+                <Scissors size={14} />
+              </button>
+            )}
+          </div>
         )}
       </div>
     </div>
@@ -226,7 +275,7 @@ function SelectorNivel({
 // ── Columna de máquina ─────────────────────────────────────────
 
 function ColumnaMaquina({
-  col, ops, puedeEditar, arrastrable, onNivel, onAgregar, onQuitar, onOrden,
+  col, ops, puedeEditar, arrastrable, onNivel, onAgregar, onQuitar, onOrden, onParcial,
 }: {
   col: MaqColumna
   ops: MaqOp[]
@@ -236,7 +285,11 @@ function ColumnaMaquina({
   onAgregar: () => void
   onQuitar: (op_docto: number) => void
   onOrden: (doctos: number[]) => void
+  onParcial: (op: MaqOp) => void
 }) {
+  // Las OPs con el parcial cumplido van al final, fuera del orden de trabajo (no se arrastran).
+  const activas = ops.filter(o => !o.parcial_cumplido)
+  const cumplidas = ops.filter(o => o.parcial_cumplido)
   const cfg = NIVELES[col.nivel]
   // Mouse: arrastra al mover 6 px. Táctil: arrastra solo tras mantener presionado 250 ms sin mover
   // el dedo más de 8 px; si el dedo se mueve antes, es scroll normal.
@@ -248,12 +301,14 @@ function ColumnaMaquina({
   const onDragStart = ({ activatorEvent }: DragStartEvent) => {
     if (activatorEvent.type === 'touchstart') navigator.vibrate?.(25)
   }
+  // Solo se ordenan las activas; el servidor deja al final las que no van en la lista.
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return
-    const desde = col.ops.findIndex(o => o.op_docto === active.id)
-    const hasta = col.ops.findIndex(o => o.op_docto === over.id)
+    const orden = col.ops.filter(o => !o.parcial_cumplido)
+    const desde = orden.findIndex(o => o.op_docto === active.id)
+    const hasta = orden.findIndex(o => o.op_docto === over.id)
     if (desde < 0 || hasta < 0) return
-    onOrden(arrayMove(col.ops, desde, hasta).map(o => o.op_docto))
+    onOrden(arrayMove(orden, desde, hasta).map(o => o.op_docto))
   }
 
   return (
@@ -307,26 +362,201 @@ function ColumnaMaquina({
         </div>
 
         <DndContext sensors={sensores} collisionDetection={closestCenter} onDragStart={onDragStart} onDragEnd={onDragEnd}>
-          <SortableContext items={ops.map(o => o.op_docto)} strategy={verticalListSortingStrategy}>
-            <div className="space-y-2 flex-1 max-h-[480px] overflow-y-auto pr-1 -mr-1">
-              {ops.map(op => (
+          <div className="space-y-2 flex-1 max-h-[480px] overflow-y-auto pr-1 -mr-1">
+            <SortableContext items={activas.map(o => o.op_docto)} strategy={verticalListSortingStrategy}>
+              {activas.map(op => (
                 <TarjetaOp
                   key={op.op_docto}
                   op={op}
                   arrastrable={arrastrable}
                   puedeEditar={puedeEditar}
                   onQuitar={() => onQuitar(op.op_docto)}
+                  onParcial={() => onParcial(op)}
                 />
               ))}
-              {ops.length === 0 && (
-                <div className="border-2 border-dashed border-slate-200 rounded-xl p-5 text-center text-slate-400 text-xs">
-                  {col.ops.length ? 'Sin coincidencias' : puedeEditar ? 'Sin OPs programadas. Usa “Agregar OP”.' : 'Sin OPs programadas'}
-                </div>
-              )}
-            </div>
-          </SortableContext>
+            </SortableContext>
+            {cumplidas.length > 0 && (
+              <>
+                <p
+                  className="pt-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400"
+                  title="Ya se produjo su parcial: siguen en la máquina pero no suman carga. Ponles otro parcial o quítalo para programar el resto."
+                >
+                  Parcial cumplido
+                </p>
+                {cumplidas.map(op => (
+                  <TarjetaOp
+                    key={op.op_docto}
+                    op={op}
+                    arrastrable={false}
+                    puedeEditar={puedeEditar}
+                    onQuitar={() => onQuitar(op.op_docto)}
+                    onParcial={() => onParcial(op)}
+                  />
+                ))}
+              </>
+            )}
+            {ops.length === 0 && (
+              <div className="border-2 border-dashed border-slate-200 rounded-xl p-5 text-center text-slate-400 text-xs">
+                {col.ops.length ? 'Sin coincidencias' : puedeEditar ? 'Sin OPs programadas. Usa “Agregar OP”.' : 'Sin OPs programadas'}
+              </div>
+            )}
+          </div>
         </DndContext>
       </div>
+    </div>
+  )
+}
+
+// ── Ventana "Parcial" ──────────────────────────────────────────
+
+function ParcialModal({
+  col, op, onClose, onGuardado,
+}: { col: MaqColumna; op: MaqOp; onClose: () => void; onGuardado: () => Promise<unknown> }) {
+  // Parcial en curso: se cambia su cantidad y se conserva lo ya producido de él.
+  // Sin parcial o con el anterior cumplido: el nuevo se cuenta desde lo que la OP lleva hoy.
+  const enCurso = op.parcial != null && !op.parcial_cumplido
+  const producido = enCurso ? op.parcial_producido ?? 0 : 0
+  const maximo = op.pendiente + producido
+  const [texto, setTexto] = useState(enCurso ? String(op.parcial) : '')
+  const terminar = async () => { await onGuardado(); onClose() }
+  const mutGuardar = useMutation({
+    mutationFn: (cantidad: number) => ponerParcialOp(col.maquina_id, op.op_docto, cantidad),
+    onSuccess: terminar,
+  })
+  const mutQuitar = useMutation({
+    mutationFn: () => quitarParcialOp(col.maquina_id, op.op_docto),
+    onSuccess: terminar,
+  })
+  const ocupado = mutGuardar.isPending || mutQuitar.isPending
+  const error = mutGuardar.error ?? mutQuitar.error
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !ocupado) onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose, ocupado])
+
+  const cantidad = Number(texto)
+  const valida = texto !== '' && Number.isInteger(cantidad) && cantidad >= 1 && cantidad <= maximo
+  const falta = valida ? Math.max(cantidad - producido, 0) : 0
+  // Si la OP está repartida, todas las máquinas hacen su parte a la vez: tardan falta / capacidad total.
+  const capTotal = op.participacion > 0 ? (col.capacidad_hora * 100) / op.participacion : col.capacidad_hora
+  const horas = capTotal > 0 ? falta / capTotal : null
+  const repartida = op.compartida_con.length > 0
+
+  return (
+    <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <form
+        onSubmit={e => { e.preventDefault(); if (valida && !ocupado) mutGuardar.mutate(cantidad) }}
+        className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden"
+      >
+        <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-lg font-semibold text-slate-800 flex items-center gap-2">
+              <Scissors size={17} className="text-indigo-600" /> Parcial · OP {op.op_docto}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5 truncate" title={op.item ?? ''}>
+              {op.item || '—'}{op.marca ? ` · ${op.marca}` : ''}
+            </p>
+          </div>
+          <button type="button" onClick={onClose} disabled={ocupado} title="Cerrar" className="text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg p-1 transition">
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="px-5 py-4 space-y-3">
+          <div className="grid grid-cols-3 gap-2 text-center">
+            {([
+              ['Ordenadas', op.cantidad],
+              ['Producidas', op.cant_consumida],
+              ['Faltan', op.pendiente],
+            ] as const).map(([k, v]) => (
+              <div key={k} className="rounded-xl bg-slate-50 border border-slate-100 py-2">
+                <p className="text-[11px] text-slate-500">{k}</p>
+                <p className="text-sm font-semibold text-slate-800 tabular-nums">{fmtNum(v)}</p>
+              </div>
+            ))}
+          </div>
+
+          {enCurso && (
+            <p className="text-xs text-indigo-700 bg-indigo-50 rounded-lg px-3 py-2">
+              Parcial actual: {fmtNum(op.parcial)} u. Ya se produjeron {fmtNum(producido)} desde que se puso.
+            </p>
+          )}
+          {op.parcial_cumplido && (
+            <p className="text-xs text-emerald-700 bg-emerald-50 rounded-lg px-3 py-2">
+              El parcial de {fmtNum(op.parcial)} u. ya se cumplió. El nuevo se cuenta desde hoy y la OP vuelve al final del orden de trabajo.
+            </p>
+          )}
+
+          <label className="block">
+            <span className="text-sm font-medium text-slate-700">Cantidad del parcial (unidades)</span>
+            <input
+              autoFocus
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={maximo}
+              step={1}
+              value={texto}
+              onChange={e => setTexto(e.target.value)}
+              placeholder={`Hasta ${fmtNum(maximo)}`}
+              className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-300"
+            />
+            <span className="block mt-1 text-[11px] text-slate-500">
+              {enCurso
+                ? `Cuenta desde que se puso el parcial. Máximo ${fmtNum(maximo)} (lo que falta de la OP más lo ya producido del parcial).`
+                : `Unidades a producir desde hoy. Máximo ${fmtNum(maximo)}, lo que le falta a la OP.`}
+            </span>
+          </label>
+
+          {texto !== '' && !valida && (
+            <p className="text-xs text-rose-600">Escribe un número entero entre 1 y {fmtNum(maximo)}.</p>
+          )}
+          {valida && (
+            <div className="text-xs text-slate-600 bg-slate-50 rounded-lg px-3 py-2 space-y-0.5">
+              <p>
+                Se programan <b className="text-slate-800">{fmtNum(falta)} u.</b>
+                {horas != null && <> · ≈ <b className="text-slate-800">{horas.toFixed(1)} h</b> de máquina</>}
+                {repartida && <> (repartidas con {op.compartida_con.join(', ')}, al mismo tiempo)</>}
+              </p>
+              <p className="text-slate-500">
+                La fecha de terminación se recalcula al guardar, según el orden de trabajo de la máquina.
+                Al cumplirse, la OP queda al final de la lista.
+              </p>
+            </div>
+          )}
+          {error && <p className="text-xs text-rose-600">No se pudo guardar: {textoError(error)}</p>}
+        </div>
+
+        <div className="px-5 py-3 border-t border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+          {op.parcial != null ? (
+            <button
+              type="button"
+              onClick={() => mutQuitar.mutate()}
+              disabled={ocupado}
+              title="Vuelve a programar todo lo que le falta a la OP"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm text-rose-600 hover:bg-rose-50 disabled:opacity-50 transition"
+            >
+              {mutQuitar.isPending && <Loader2 size={14} className="animate-spin" />}
+              Quitar parcial
+            </button>
+          ) : <span />}
+          <div className="flex gap-2">
+            <button type="button" onClick={onClose} disabled={ocupado} className="px-4 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100 transition">
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={!valida || ocupado}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium shadow-sm transition"
+            >
+              {mutGuardar.isPending ? <Loader2 size={15} className="animate-spin" /> : <Scissors size={15} />}
+              Guardar parcial
+            </button>
+          </div>
+        </div>
+      </form>
     </div>
   )
 }
@@ -512,6 +742,7 @@ export default function KanbanMaquinas() {
   const [filtroNivel, setFiltroNivel] = useState<NivelPrioridad | null>(null)
   const [soloConOps, setSoloConOps] = useState(false)
   const [agregarA, setAgregarA] = useState<MaqColumna | null>(null)
+  const [parcialDe, setParcialDe] = useState<{ col: MaqColumna; op: MaqOp } | null>(null)
 
   const { data: cols = [], isLoading, error } = useQuery({
     queryKey: KANBAN_MAQUINAS_KEY,
@@ -766,6 +997,7 @@ export default function KanbanMaquinas() {
                     onAgregar={() => setAgregarA(col)}
                     onQuitar={op_docto => mutQuitar.mutate({ maquina_id: col.maquina_id, op_docto })}
                     onOrden={doctos => mutOrden.mutate({ maquina_id: col.maquina_id, doctos })}
+                    onParcial={op => setParcialDe({ col, op })}
                   />
                 ))}
               </div>
@@ -776,6 +1008,9 @@ export default function KanbanMaquinas() {
 
       {agregarA && (
         <AgregarOpsModal col={agregarA} onClose={() => setAgregarA(null)} onAgregado={refrescar} />
+      )}
+      {parcialDe && (
+        <ParcialModal col={parcialDe.col} op={parcialDe.op} onClose={() => setParcialDe(null)} onGuardado={refrescar} />
       )}
     </div>
   )

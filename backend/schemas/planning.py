@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from typing import Any, List, Literal, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AsignacionCreate(BaseModel):
@@ -233,8 +233,13 @@ class MaqOpOut(BaseModel):
     cantidad: Optional[int] = None
     cant_consumida: Optional[int] = None
     pendiente: int = 0                         # pendiente de toda la OP
+    # Parcial: en vez de toda la OP se programan solo `parcial` unidades más.
+    parcial: Optional[int] = None              # cantidad del parcial (None = toda la OP)
+    parcial_producido: Optional[int] = None    # producidas desde que se puso el parcial
+    parcial_cumplido: bool = False             # ya se produjo: va al final y no suma carga
+    a_producir: int = 0                        # lo que se programa: lo que falta del parcial o el pendiente
     # Una OP puede estar en varias máquinas de la ruta: se reparte según su capacidad.
-    pendiente_maquina: int = 0                 # la parte de esta máquina
+    pendiente_maquina: int = 0                 # la parte de esta máquina de a_producir
     participacion: float = 100.0               # % de la OP que hace esta máquina
     compartida_con: List[str] = []             # otras máquinas que hacen la misma OP
     pct_completado: float = 0.0
@@ -286,3 +291,7 @@ class MaqOpsIn(BaseModel):
 
 class MaqNivelIn(BaseModel):
     nivel: NivelPrioridad
+
+
+class MaqParcialIn(BaseModel):
+    cantidad: int = Field(..., gt=0)           # unidades del parcial, contadas desde que se pone

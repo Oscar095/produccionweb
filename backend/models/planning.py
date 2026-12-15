@@ -225,6 +225,27 @@ class MaquinaPrioridad(Base):
     autor = relationship("Usuario")
 
 
+class OpParcial(Base):
+    """
+    Parcial de una OP en el Kanban por Máquina: en vez de toda la OP se programan
+    solo `cantidad` unidades más del renglón de esa ruta. Lo producido del parcial es
+    cant_consumida − consumida_inicial (lo que la OP llevaba al ponerlo). Cuando se
+    cumple, la OP queda al final de la lista de sus máquinas y deja de sumar carga.
+    Una fila por (ruta, OP): si la OP está repartida entre varias máquinas de la
+    ruta, el parcial se reparte igual, según su capacidad.
+    """
+    __tablename__ = "op_parciales"
+    __table_args__ = {"schema": "planeacion"}
+
+    rutas_siesa_id    = Column(Integer, ForeignKey("planeacion.rutas_siesa.id"), primary_key=True)
+    op_docto          = Column(Integer, primary_key=True)
+    cantidad          = Column(Integer, nullable=False)
+    consumida_inicial = Column(Integer, nullable=False, default=0)
+    actualizado_at    = Column(DateTime, default=lambda: datetime.now(timezone.utc),
+                               onupdate=lambda: datetime.now(timezone.utc))
+    actualizado_por   = Column(Integer, ForeignKey("planeacion.usuarios.id"))
+
+
 class CierreAutoCorrida(Base):
     """
     Una ejecución del cierre automático de OPs (services/cierre_auto.py): la

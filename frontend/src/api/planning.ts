@@ -63,7 +63,11 @@ export type MaqOp = {
   cantidad?: number | null
   cant_consumida?: number | null
   pendiente: number              // de toda la OP
-  pendiente_maquina: number      // la parte de esta máquina (OP repartida según capacidad)
+  parcial?: number | null        // cantidad del parcial (null = se programa toda la OP)
+  parcial_producido?: number | null  // producidas desde que se puso el parcial
+  parcial_cumplido: boolean      // ya se produjo: va al final de la lista y no suma carga
+  a_producir: number             // lo que se programa: lo que falta del parcial o todo el pendiente
+  pendiente_maquina: number      // la parte de esta máquina de a_producir (OP repartida según capacidad)
   participacion: number          // % de la OP que hace esta máquina
   compartida_con: string[]       // otras máquinas que hacen la misma OP
   pct_completado: number
@@ -128,6 +132,14 @@ export const ordenarOpsMaquina = (maquina_id: number, op_doctos: number[]) =>
 
 export const cambiarNivelMaquina = (maquina_id: number, nivel: NivelPrioridad) =>
   api.put(`${KM}/${maquina_id}/nivel`, { nivel }).then(r => r.data)
+
+/** Programa solo `cantidad` unidades más de la OP (en todas las máquinas de la ruta que la tienen). */
+export const ponerParcialOp = (maquina_id: number, op_docto: number, cantidad: number) =>
+  api.put(`${KM}/${maquina_id}/ops/${op_docto}/parcial`, { cantidad }).then(r => r.data)
+
+/** Quita el parcial: se vuelve a programar todo lo que le falta a la OP. */
+export const quitarParcialOp = (maquina_id: number, op_docto: number) =>
+  api.delete(`${KM}/${maquina_id}/ops/${op_docto}/parcial`).then(r => r.data)
 
 export type OpAbierta = {
   docto: number

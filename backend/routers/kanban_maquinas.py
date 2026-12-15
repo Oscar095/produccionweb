@@ -12,6 +12,13 @@ De cada OP se muestra el renglón que va por la ruta de la máquina
 ruta a la vez: se reparte entre ellas según su capacidad (cada una hace
 pendiente × su capacidad / capacidad total, así todas tardan pendiente / capacidad
 total) y la OP termina cuando la última acaba su parte.
+
+Parcial: de una OP larga se puede programar solo una parte (planeacion.op_parciales,
+una fila por ruta y OP). La carga y la fecha de terminación se calculan con lo que
+falta del parcial en vez de todo el pendiente. Lo producido del parcial se cuenta
+desde que se puso (cant_consumida − consumida_inicial). Cumplido el parcial, la OP
+sigue en la máquina pero al final de la lista y sin sumar carga, hasta que se le
+ponga otro parcial o se quite (y vuelve a programarse todo lo que falta).
 """
 from collections import defaultdict
 from datetime import datetime
@@ -24,10 +31,10 @@ from sqlalchemy.orm import Session
 from auth import require_permiso
 from database import get_db
 from models.maintenance import EstadoMaquina
-from models.planning import Asignacion, MaquinaPrioridad, RutaSiesa, Usuario
+from models.planning import Asignacion, MaquinaPrioridad, OpParcial, RutaSiesa, Usuario
 from models.production import CentroCostos, Maquina, OpNumero
 from schemas.planning import (
-    MaqColumnaOut, MaqDisponibleOut, MaqNivelIn, MaqOpOut, MaqOpsIn,
+    MaqColumnaOut, MaqDisponibleOut, MaqNivelIn, MaqOpOut, MaqOpsIn, MaqParcialIn,
 )
 from services.working_hours import add_operative_hours
 
@@ -53,6 +60,53 @@ def _pendiente(op: OpNumero) -> int:
 def _pct(op: OpNumero) -> float:
     cant = op.cantidad or 0
     return round(min((op.cant_consumida or 0) / cant * 100, 100), 1) if cant else 0.0
+
+
+def _fmt(n: int) -> str:
+    return f"{n:,}".replace(",", ".")
+
+
+def _parciales(db: Session, rutas_ids, doctos=None) -> Dict[Tuple[int, int], OpParcial]:
+    """{(ruta, OP): parcial} de esas rutas (y OPs, si se indican)."""
+    q = db.query(OpParcial).filter(OpParcial.rutas_siesa_id.in_(list(rutas_ids)))
+    if doctos is not None:
+        q = q.filter(OpParcial.op_docto.in_(list(doctos)))
+    return {(p.rutas_siesa_id, p.op_docto): p for p in q}
+
+
+def _plan(op: OpNumero, parcial: Optional[OpParcial]) -> Tuple[int, Optional[int], bool]:
+    """Qué se programa de la OP: (unidades a producir, producidas del parcial, parcial
+    cumplido). Sin parcial se programa todo el pendiente; con parcial, lo que le falta."""
+    pend = _pendiente(op)
+    if parcial is None:
+        return pend, None, False
+    hechas = max((op.cant_consumida or 0) - (parcial.consumida_inicial or 0), 0)
+    falta = max(parcial.cantidad - hechas, 0)
+    return min(falta, pend), min(hechas, parcial.cantidad), falta <= 0
+
+
+def _asignaciones_op(db: Session, rutas_siesa_id: int, op_docto: int) -> List[Asignacion]:
+    """Asignaciones activas de la OP en las máquinas de la ruta."""
+    return (
+        db.query(Asignacion)
+        .join(Maquina, Maquina.Id == Asignacion.maquina_id)
+        .filter(
+            Maquina.rutas_siesa_id == rutas_siesa_id,
+            Asignacion.op_docto == op_docto,
+            Asignacion.suspendida == False,  # noqa: E712
+        )
+        .all()
+    )
+
+
+def _al_final(db: Session, asignaciones: List[Asignacion]) -> None:
+    """Pasa esas asignaciones al final del orden de trabajo de su máquina (una OP con
+    el parcial cumplido ya se ve al final; si vuelve a programarse, queda ahí)."""
+    for a in asignaciones:
+        ultima = db.query(func.max(Asignacion.prioridad)).filter(
+            Asignacion.maquina_id == a.maquina_id, Asignacion.suspendida == False,  # noqa: E712
+        ).scalar() or 0
+        a.prioridad = ultima + 1
 
 
 def _renglones_por_ruta(db: Session, rutas: set) -> Dict[str, Dict[int, OpNumero]]:
@@ -117,7 +171,7 @@ def _horas_parte(pendiente: int, cap: int, cap_total: int) -> Optional[float]:
 
 def _recalcular_fin_plan(db: Session, rutas_siesa_id: int, renglones: Dict[int, OpNumero], doctos) -> None:
     """fecha_fin_plan de cada asignación de esas OPs en la ruta = su inicio + las horas
-    de su parte (la OP repartida entre las máquinas que la tienen)."""
+    de su parte (la OP, o lo que falta de su parcial, repartida entre las máquinas que la tienen)."""
     caps = {mid: m.capacidad_hora or 0 for mid, m in _hermanas(db, rutas_siesa_id).items()}
     filas = (
         db.query(Asignacion)
@@ -131,13 +185,15 @@ def _recalcular_fin_plan(db: Session, rutas_siesa_id: int, renglones: Dict[int, 
     por_op: Dict[int, List[Asignacion]] = defaultdict(list)
     for a in filas:
         por_op[a.op_docto].append(a)
+    parciales = _parciales(db, [rutas_siesa_id], list(por_op)) if por_op else {}
     for docto, asigs in por_op.items():
         op = renglones.get(docto)
         if op is None:
             continue
+        a_producir, _, _ = _plan(op, parciales.get((rutas_siesa_id, docto)))
         cap_total = sum(caps.get(a.maquina_id, 0) for a in asigs)
         for a in asigs:
-            horas = _horas_parte(_pendiente(op), caps.get(a.maquina_id, 0), cap_total)
+            horas = _horas_parte(a_producir, caps.get(a.maquina_id, 0), cap_total)
             a.fecha_fin_plan = add_operative_hours(a.fecha_inicio_plan, horas) if horas else a.fecha_inicio_plan
 
 
@@ -195,23 +251,29 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
 
     cap_de = {m.Id: m.capacidad_hora or 0 for m, _, _, _ in maquinas}
     nombre_de = {m.Id: _txt(m.nombre) or str(m.Id) for m, _, _, _ in maquinas}
+    parciales = _parciales(db, {r.id for _, r, _, _ in maquinas})
 
-    # 1) Cola de cada máquina: horas de su parte de cada OP y cuándo la termina.
+    # 1) Cola de cada máquina: horas de su parte de cada OP (o de lo que falta de su
+    #    parcial) y cuándo la termina. Las de parcial cumplido van al final sin sumar carga.
     ahora = datetime.utcnow()
     colas: Dict[int, list] = {}
     carga_de: Dict[int, float] = {}
     fin_partes: Dict[Tuple[str, int], List[datetime]] = defaultdict(list)
-    for m, _, _, _ in maquinas:
+    for m, r, _, _ in maquinas:
         ruta = ruta_de[m.Id]
         cap = cap_de[m.Id]
-        cursor, carga, cola = ahora, 0.0, []
+        cursor, carga, cola, al_final = ahora, 0.0, [], []
         for a in por_maquina[m.Id]:
             op = renglones[ruta][a.op_docto]
-            pend = _pendiente(op)
+            parcial = parciales.get((r.id, a.op_docto))
+            a_producir, _, cumplido = plan = _plan(op, parcial)
             con = maquinas_de_op[(ruta, a.op_docto)]
             cap_total = sum(cap_de[x] for x in con)
-            parte = round(pend * cap / cap_total) if cap_total else pend
-            horas = _horas_parte(pend, cap, cap_total)
+            if cumplido:
+                al_final.append((a, op, parcial, plan, 0, None, None, con, cap_total))
+                continue
+            parte = round(a_producir * cap / cap_total) if cap_total else a_producir
+            horas = _horas_parte(a_producir, cap, cap_total)
             fin = None
             if horas is not None:
                 if horas > 0:
@@ -219,8 +281,8 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
                     carga += horas
                 fin = cursor
                 fin_partes[(ruta, a.op_docto)].append(fin)
-            cola.append((a, op, pend, parte, horas, fin, con, cap_total))
-        colas[m.Id] = cola
+            cola.append((a, op, parcial, plan, parte, horas, fin, con, cap_total))
+        colas[m.Id] = cola + al_final
         carga_de[m.Id] = carga
 
     # 2) Tarjetas: la OP termina cuando la última máquina acaba su parte.
@@ -229,7 +291,9 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
         ruta = ruta_de[m.Id]
         cap = cap_de[m.Id]
         ops: List[MaqOpOut] = []
-        for orden, (a, op, pend, parte, horas, fin, con, cap_total) in enumerate(colas[m.Id], 1):
+        for orden, (a, op, parcial, plan, parte, horas, fin, con, cap_total) in enumerate(colas[m.Id], 1):
+            a_producir, producido, cumplido = plan
+            pend = _pendiente(op)
             fines = fin_partes.get((ruta, a.op_docto))
             fin_op = max(fines) if fines else None
             entrega = op.f851_fecha_terminacion
@@ -243,6 +307,10 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
                 cantidad=op.cantidad,
                 cant_consumida=op.cant_consumida,
                 pendiente=pend,
+                parcial=parcial.cantidad if parcial else None,
+                parcial_producido=producido,
+                parcial_cumplido=cumplido,
+                a_producir=a_producir,
                 pendiente_maquina=parte,
                 participacion=round(cap / cap_total * 100, 1) if cap_total else 100.0,
                 compartida_con=[nombre_de[x] for x in con if x != m.Id],
@@ -251,7 +319,7 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
                 fecha_entrega=entrega,
                 fin_maquina=fin,
                 fin_estimado=fin_op,
-                llega_tarde=bool(fin_op and entrega and pend > 0 and fin_op.date() > entrega.date()),
+                llega_tarde=bool(fin_op and entrega and a_producir > 0 and fin_op.date() > entrega.date()),
                 completada=pend <= 0 and (op.cantidad or 0) > 0,
             ))
         carga = carga_de[m.Id]
@@ -316,11 +384,14 @@ def ops_disponibles(maquina_id: int, db: Session = Depends(get_db), _=Depends(pu
             en_otras[a.op_docto].append(a.maquina_id)
 
     cap = maquina.capacidad_hora or 0
+    parciales = _parciales(db, [ruta_obj.id], list(renglones))
     salida = []
     for docto, op in renglones.items():
         pend = _pendiente(op)
         if docto in en_esta or pend <= 0:
             continue
+        # Si la OP ya tiene un parcial en curso en la ruta, se programa lo que falta de él.
+        a_producir, _, cumplido = _plan(op, parciales.get((ruta_obj.id, docto)))
         otras = en_otras.get(docto, [])
         cap_total = cap + sum(hermanas[x].capacidad_hora or 0 for x in otras)
         salida.append(MaqDisponibleOut(
@@ -330,7 +401,7 @@ def ops_disponibles(maquina_id: int, db: Session = Depends(get_db), _=Depends(pu
             clientes=op.clientes,
             cantidad=op.cantidad,
             pendiente=pend,
-            horas=_horas_parte(pend, cap, cap_total),
+            horas=_horas_parte(pend if cumplido else a_producir, cap, cap_total),
             fecha_entrega=op.f851_fecha_terminacion,
             created_at=op.created_at,
             programada_en_ids=otras,
@@ -413,7 +484,8 @@ def quitar_op(
     _=Depends(puede_editar),
 ):
     """Saca la OP de la programación de la máquina (la OP sigue abierta en Siesa). Si
-    estaba repartida, las demás máquinas de la ruta se quedan con su parte."""
+    estaba repartida, las demás máquinas de la ruta se quedan con su parte. Si ya no
+    queda en ninguna máquina de la ruta, se borra también su parcial."""
     quitadas = (
         db.query(Asignacion)
         .filter(Asignacion.maquina_id == maquina_id, Asignacion.op_docto == op_docto)
@@ -426,8 +498,86 @@ def quitar_op(
         ruta = _txt(fila.nombre_ruta)
         renglones = _renglones_por_ruta(db, {ruta}).get(ruta, {})
         _recalcular_fin_plan(db, fila.rutas_siesa_id, renglones, [op_docto])
+        if not _asignaciones_op(db, fila.rutas_siesa_id, op_docto):
+            db.query(OpParcial).filter(
+                OpParcial.rutas_siesa_id == fila.rutas_siesa_id, OpParcial.op_docto == op_docto,
+            ).delete(synchronize_session=False)
     db.commit()
     return {"ok": True, "quitadas": quitadas}
+
+
+@router.put("/{maquina_id}/ops/{op_docto}/parcial")
+def poner_parcial(
+    maquina_id: int,
+    op_docto: int,
+    body: MaqParcialIn,
+    db: Session = Depends(get_db),
+    usuario: Usuario = Depends(puede_editar),
+):
+    """Programa solo un parcial de la OP: `cantidad` unidades más, contadas desde
+    ahora. Vale para todas las máquinas de la ruta que tienen la OP (se reparte igual
+    que la OP). Si ya hay un parcial en curso, cambia su cantidad y conserva lo que ya
+    se produjo de él. La carga y la fecha de terminación salen de lo que falta del parcial."""
+    maquina, ruta_obj = _maquina_y_ruta(db, maquina_id)
+    ruta = _txt(ruta_obj.nombre_ruta)
+    asigs = _asignaciones_op(db, ruta_obj.id, op_docto)
+    if not any(a.maquina_id == maquina_id for a in asigs):
+        raise HTTPException(status_code=404, detail=f"La OP {op_docto} no está programada en esta máquina")
+    renglones = _renglones_por_ruta(db, {ruta}).get(ruta, {})
+    op = renglones.get(op_docto)
+    if op is None:
+        raise HTTPException(status_code=400, detail=f"La OP {op_docto} ya no está abierta en la ruta {ruta}")
+    pend = _pendiente(op)
+    if pend <= 0:
+        raise HTTPException(status_code=400, detail="La OP ya produjo todo lo ordenado: no queda nada para un parcial")
+
+    p = db.get(OpParcial, (ruta_obj.id, op_docto))
+    _, producido, cumplido = _plan(op, p)
+    en_curso = p is not None and not cumplido
+    maximo = pend + (producido or 0) if en_curso else pend
+    if body.cantidad > maximo:
+        detalle = " (lo que le falta a la OP más lo ya producido del parcial)" if en_curso and producido else ", lo que le falta a la OP"
+        raise HTTPException(status_code=400, detail=f"El parcial no puede pasar de {_fmt(maximo)} unidades{detalle}")
+
+    if cumplido:
+        _al_final(db, asigs)        # vuelve a programarse al final, donde ya se veía
+    if p is None:
+        p = OpParcial(rutas_siesa_id=ruta_obj.id, op_docto=op_docto)
+        db.add(p)
+    if not en_curso:                # parcial nuevo: se cuenta desde lo que la OP lleva hoy
+        p.consumida_inicial = op.cant_consumida or 0
+    p.cantidad = body.cantidad
+    p.actualizado_por = usuario.id
+    p.actualizado_at = datetime.utcnow()
+    db.flush()
+    _recalcular_fin_plan(db, maquina.rutas_siesa_id, renglones, [op_docto])
+    db.commit()
+    return {"ok": True, "op_docto": op_docto, "cantidad": body.cantidad}
+
+
+@router.delete("/{maquina_id}/ops/{op_docto}/parcial")
+def quitar_parcial(
+    maquina_id: int,
+    op_docto: int,
+    db: Session = Depends(get_db),
+    _=Depends(puede_editar),
+):
+    """Quita el parcial: se vuelve a programar todo lo que le falta a la OP, en todas
+    las máquinas de la ruta que la tienen."""
+    maquina, ruta_obj = _maquina_y_ruta(db, maquina_id)
+    p = db.get(OpParcial, (ruta_obj.id, op_docto))
+    if p is None:
+        return {"ok": True, "quitado": False}
+    ruta = _txt(ruta_obj.nombre_ruta)
+    renglones = _renglones_por_ruta(db, {ruta}).get(ruta, {})
+    op = renglones.get(op_docto)
+    if op is not None and _plan(op, p)[2]:
+        _al_final(db, _asignaciones_op(db, ruta_obj.id, op_docto))
+    db.delete(p)
+    db.flush()
+    _recalcular_fin_plan(db, maquina.rutas_siesa_id, renglones, [op_docto])
+    db.commit()
+    return {"ok": True, "quitado": True}
 
 
 @router.put("/{maquina_id}/orden")

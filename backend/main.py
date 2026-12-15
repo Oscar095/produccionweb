@@ -16,7 +16,7 @@ from models import *   # registra todos los modelos con Base
 from models.planning import (
     Usuario, Asignacion, ParadaProgramada, ResumenSemanal,
     Rol, RolPermiso, RutaSiesa, KanbanPrioridad, KanbanCheck, MetaKPI, OpCierre,
-    MaquinaPrioridad, CierreAutoCorrida, CierreAutoOp,
+    MaquinaPrioridad, OpParcial, CierreAutoCorrida, CierreAutoOp,
 )
 
 from models.production import OpNumero, OpsLiveEstado
@@ -105,6 +105,7 @@ def startup():
             OpNumero.__table__,        # planeacion.op_numeros_live (OPs en línea)
             OpsLiveEstado.__table__,
             MaquinaPrioridad.__table__,  # Kanban por Máquina: nivel normal/alto/muy alto
+            OpParcial.__table__,         #   y parciales de OP
             CierreAutoCorrida.__table__,  # cierre automático diario de OPs: corridas
             CierreAutoOp.__table__,       #   y resultado por OP
         ],
