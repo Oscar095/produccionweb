@@ -222,6 +222,42 @@ class CierreAutoEstadoOut(BaseModel):
 NivelPrioridad = Literal["normal", "alto", "muy_alto"]
 
 
+class MaqEtapaOut(BaseModel):
+    """Avance de un componente de semiproceso de la OP (su renglón 1410K en Siesa):
+    impresión = el polyboard impreso, troquelado = la hojilla."""
+    etapa: Literal["impresion", "troquelado"]
+    estado: Literal["completo", "parcial", "pendiente"]   # completo = cumplido en Siesa o todo entregado
+    cantidad: int = 0                          # ordenado del componente
+    entregado: int = 0                         # entregado hasta ahora (cant_consumida)
+
+
+class MaqComponenteOut(BaseModel):
+    """Un componente de la OP (un renglón en Siesa): impresión, troquelado o formación."""
+    etapa: Optional[Literal["impresion", "troquelado", "formacion"]] = None
+    item: Optional[str] = None
+    tipo_inv: Optional[str] = None
+    ruta: Optional[str] = None
+    estado_siesa: Optional[str] = None         # Aprobado | Comprometido | Cumplido | Cerrado
+    estado: Literal["completo", "parcial", "pendiente"] = "pendiente"
+    cantidad: int = 0
+    entregado: int = 0
+    pendiente: int = 0
+    fecha_terminacion: Optional[datetime] = None   # fecha de terminación del renglón en Siesa
+    fecha_cumplida: Optional[datetime] = None
+
+
+class MaqOpDetalleOut(BaseModel):
+    """Detalle de una OP (botón de información de la tarjeta)."""
+    op_docto: int
+    pedidos: Optional[str] = None              # pedido(s) PK relacionados
+    clientes: Optional[str] = None
+    marca: Optional[str] = None
+    fecha_docto: Optional[datetime] = None     # fecha de la OP en Siesa
+    fecha_entrega: Optional[datetime] = None   # terminación del producto terminado
+    en_siesa: bool = True                      # False: ya no sale en la API (cerrada)
+    componentes: List[MaqComponenteOut] = []   # en orden: impresión, troquelado, formación
+
+
 class MaqOpOut(BaseModel):
     """OP programada en una máquina (el renglón de la OP que va por la ruta de la máquina)."""
     op_docto: int
@@ -249,6 +285,7 @@ class MaqOpOut(BaseModel):
     fin_estimado: Optional[datetime] = None    # cuándo termina la OP (la última máquina), Lun–Vie 24 h
     llega_tarde: bool = False                  # fin_estimado después de la fecha de entrega
     completada: bool = False                   # ya produjo lo ordenado (falta cerrarla en Siesa)
+    etapas: List[MaqEtapaOut] = []             # impresión y troquelado de la OP: ¿ya se hicieron?
 
 
 class MaqColumnaOut(BaseModel):

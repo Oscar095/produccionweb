@@ -19,6 +19,11 @@ falta del parcial en vez de todo el pendiente. Lo producido del parcial se cuent
 desde que se puso (cant_consumida − consumida_inicial). Cumplido el parcial, la OP
 sigue en la máquina pero al final de la lista y sin sumar carga, hasta que se le
 ponga otro parcial o se quite (y vuelve a programarse todo lo que falta).
+
+Impreso / troquelado: la OP se hace en impresión → troquelado → formación. Los dos
+primeros son componentes de semiproceso (renglones 1410K: el polyboard impreso y la
+hojilla). Cada tarjeta trae su avance (etapas): completo si el renglón está cumplido en
+Siesa (o ya se entregó todo), parcial si ya tiene entregas.
 """
 from collections import defaultdict
 from datetime import datetime
@@ -34,7 +39,8 @@ from models.maintenance import EstadoMaquina
 from models.planning import Asignacion, MaquinaPrioridad, OpParcial, RutaSiesa, Usuario
 from models.production import CentroCostos, Maquina, OpNumero
 from schemas.planning import (
-    MaqColumnaOut, MaqDisponibleOut, MaqNivelIn, MaqOpOut, MaqOpsIn, MaqParcialIn,
+    MaqColumnaOut, MaqComponenteOut, MaqDisponibleOut, MaqEtapaOut, MaqNivelIn, MaqOpDetalleOut,
+    MaqOpOut, MaqOpsIn, MaqParcialIn,
 )
 from services.working_hours import add_operative_hours
 
@@ -132,6 +138,72 @@ def _renglones_por_ruta(db: Session, rutas: set) -> Dict[str, Dict[int, OpNumero
         if actual is None or peso(op) > peso(actual):
             por_ruta[ruta][op.docto] = op
     return por_ruta
+
+
+def _etapa(op: OpNumero) -> Optional[str]:
+    """Qué componente de semiproceso es el renglón. Siesa no lo marca: los dos son 1410K.
+    Se ve por el ítem (POLYBOARD IMPRE… = impresión, HOJILLA… = troquelado) y, si el
+    ítem no lo dice, por la ruta (IMPRESION POLYBOARD, TROQUELADO PUNCHING, TROQUELADORA ANILLOS)."""
+    item, ruta = _txt(op.item).upper(), _txt(op.ruta_op).upper()
+    if item.startswith("POLYBOARD"):
+        return "impresion"
+    if item.startswith("HOJ"):
+        return "troquelado"
+    if "IMPRES" in ruta:
+        return "impresion"
+    if "TROQUEL" in ruta:
+        return "troquelado"
+    return None
+
+
+def _renglon_cumplido(op: OpNumero) -> bool:
+    cant = op.cantidad or 0
+    return (
+        (op.estados is not None and op.estados != 1)
+        or _txt(op.estado_siesa).lower() == "cumplido"
+        or (cant > 0 and (op.cant_consumida or 0) >= cant)
+    )
+
+
+def _estado_renglon(op: OpNumero) -> str:
+    if _renglon_cumplido(op):
+        return "completo"
+    return "parcial" if (op.cant_consumida or 0) > 0 else "pendiente"
+
+
+def _etapas(db: Session, doctos) -> Dict[int, List[MaqEtapaOut]]:
+    """{OP: [impresión, troquelado]}: si ya se imprimió / troqueló, según sus renglones de
+    semiproceso. completo = el renglón está cumplido en Siesa (o se entregó todo);
+    parcial = ya tiene entregas (bajó lo pendiente); pendiente = nada entregado."""
+    doctos = list(doctos)
+    acum: Dict[Tuple[int, str], dict] = {}
+    for i in range(0, len(doctos), 1000):          # SQL Server: máx. 2100 parámetros
+        filas = (
+            db.query(OpNumero)
+            .filter(OpNumero.docto.in_(doctos[i:i + 1000]), OpNumero.tipo_inv.like("IN1410K%"))
+            .all()
+        )
+        for op in filas:
+            etapa = _etapa(op)
+            if etapa is None:
+                continue
+            a = acum.setdefault((op.docto, etapa), {"cant": 0, "ent": 0, "todos": True, "alguno": False})
+            entregado = op.cant_consumida or 0
+            cumplido = _renglon_cumplido(op)
+            a["cant"] += op.cantidad or 0
+            a["ent"] += entregado
+            a["todos"] = a["todos"] and cumplido
+            a["alguno"] = a["alguno"] or cumplido or entregado > 0
+
+    por_op: Dict[int, List[MaqEtapaOut]] = defaultdict(list)
+    for (docto, etapa), a in sorted(acum.items(), key=lambda kv: (kv[0][0], kv[0][1] != "impresion")):
+        por_op[docto].append(MaqEtapaOut(
+            etapa=etapa,
+            estado="completo" if a["todos"] else "parcial" if a["alguno"] else "pendiente",
+            cantidad=a["cant"],
+            entregado=a["ent"],
+        ))
+    return por_op
 
 
 def _maquina_y_ruta(db: Session, maquina_id: int) -> Tuple[Maquina, RutaSiesa]:
@@ -286,6 +358,7 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
         carga_de[m.Id] = carga
 
     # 2) Tarjetas: la OP termina cuando la última máquina acaba su parte.
+    etapas = _etapas(db, {docto for _, docto in maquinas_de_op})
     columnas: List[MaqColumnaOut] = []
     for m, r, estado, tipo_inv in maquinas:
         ruta = ruta_de[m.Id]
@@ -321,6 +394,7 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
                 fin_estimado=fin_op,
                 llega_tarde=bool(fin_op and entrega and a_producir > 0 and fin_op.date() > entrega.date()),
                 completada=pend <= 0 and (op.cantidad or 0) > 0,
+                etapas=etapas.get(a.op_docto, []),
             ))
         carga = carga_de[m.Id]
 
@@ -353,6 +427,60 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
         orden_ruta.get(c.ruta_id, 9999), c.ruta_nombre.lower(), c.maquina_nombre.lower(),
     ))
     return columnas
+
+
+@router.get("/op/{op_docto}", response_model=MaqOpDetalleOut)
+def detalle_op(op_docto: int, db: Session = Depends(get_db), _=Depends(puede_ver)):
+    """Detalle de la OP para el botón de información de la tarjeta: pedido (PK), cliente
+    y cada componente (impresión → troquelado → formación) con su estado y fechas en Siesa.
+    El vendedor no se muestra: la consulta de Siesa (API_OPS_PRODUCCION) no lo trae."""
+    filas = db.query(OpNumero).filter(OpNumero.docto == op_docto).order_by(OpNumero.Id).all()
+    if not filas:
+        raise HTTPException(status_code=404, detail=f"No se encontró la OP {op_docto}")
+
+    def etapa_de(op: OpNumero) -> Optional[str]:
+        tipo = _txt(op.tipo_inv).upper()
+        if "1430K" in tipo:
+            return "formacion"
+        return _etapa(op) if "1410K" in tipo else None
+
+    orden = {"impresion": 0, "troquelado": 1, "formacion": 2}
+    componentes = sorted(
+        (
+            MaqComponenteOut(
+                etapa=etapa_de(op),
+                item=op.item,
+                tipo_inv=op.tipo_inv,
+                ruta=_txt(op.ruta_op) or None,
+                estado_siesa=op.estado_siesa,
+                estado=_estado_renglon(op),
+                cantidad=op.cantidad or 0,
+                entregado=op.cant_consumida or 0,
+                pendiente=_pendiente(op),
+                fecha_terminacion=op.f851_fecha_terminacion,
+                fecha_cumplida=op.fecha_cumplida,
+            )
+            for op in filas
+        ),
+        key=lambda c: orden.get(c.etapa, 9),
+    )
+    # Pedido, cliente, marca y entrega vienen en el renglón del producto terminado.
+    producto = next((op for op in filas if "1430K" in _txt(op.tipo_inv).upper()), filas[0])
+
+    def dato(campo: str):
+        v = getattr(producto, campo)
+        return v if v else next((getattr(op, campo) for op in filas if getattr(op, campo)), None)
+
+    return MaqOpDetalleOut(
+        op_docto=op_docto,
+        pedidos=dato("pedidos"),
+        clientes=dato("clientes"),
+        marca=dato("marca"),
+        fecha_docto=min((op.created_at for op in filas if op.created_at), default=None),
+        fecha_entrega=producto.f851_fecha_terminacion,
+        en_siesa=any(_txt(op.fuente) != "historial" for op in filas),
+        componentes=componentes,
+    )
 
 
 @router.get("/{maquina_id}/disponibles", response_model=List[MaqDisponibleOut])

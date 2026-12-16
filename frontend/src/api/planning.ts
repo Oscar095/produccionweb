@@ -77,6 +77,15 @@ export type MaqOp = {
   fin_estimado?: string | null   // cuándo termina la OP (la última máquina)
   llega_tarde: boolean
   completada: boolean
+  etapas: MaqEtapa[]             // impresión y troquelado de la OP: ¿ya se hicieron?
+}
+
+/** Avance de un componente de semiproceso de la OP (renglón 1410K en Siesa). */
+export type MaqEtapa = {
+  etapa: 'impresion' | 'troquelado'
+  estado: 'completo' | 'parcial' | 'pendiente'  // completo = cumplido en Siesa o todo entregado
+  cantidad: number
+  entregado: number
 }
 
 /** semiproceso = impresión y troquelado (inventario 1410K); terminado = formación (1430K). */
@@ -140,6 +149,35 @@ export const ponerParcialOp = (maquina_id: number, op_docto: number, cantidad: n
 /** Quita el parcial: se vuelve a programar todo lo que le falta a la OP. */
 export const quitarParcialOp = (maquina_id: number, op_docto: number) =>
   api.delete(`${KM}/${maquina_id}/ops/${op_docto}/parcial`).then(r => r.data)
+
+/** Un componente de la OP (renglón en Siesa): impresión, troquelado o formación. */
+export type MaqComponente = {
+  etapa?: 'impresion' | 'troquelado' | 'formacion' | null
+  item?: string | null
+  tipo_inv?: string | null
+  ruta?: string | null
+  estado_siesa?: string | null   // Aprobado | Comprometido | Cumplido | Cerrado
+  estado: 'completo' | 'parcial' | 'pendiente'
+  cantidad: number
+  entregado: number
+  pendiente: number
+  fecha_terminacion?: string | null
+  fecha_cumplida?: string | null
+}
+
+export type MaqOpDetalle = {
+  op_docto: number
+  pedidos?: string | null        // pedido(s) PK
+  clientes?: string | null
+  marca?: string | null
+  fecha_docto?: string | null
+  fecha_entrega?: string | null
+  en_siesa: boolean              // false: ya no sale en la API (cerrada)
+  componentes: MaqComponente[]   // impresión → troquelado → formación
+}
+
+export const getDetalleOpMaquina = (op_docto: number): Promise<MaqOpDetalle> =>
+  api.get(`${KM}/op/${op_docto}`).then(r => r.data)
 
 export type OpAbierta = {
   docto: number

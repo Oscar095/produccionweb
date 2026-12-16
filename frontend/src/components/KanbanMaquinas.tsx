@@ -10,12 +10,12 @@ import { format, parseISO, differenceInCalendarDays } from 'date-fns'
 import { es } from 'date-fns/locale'
 import {
   AlertTriangle, CalendarDays, CheckCircle2, Clock, Factory, Flag, GripVertical,
-  Inbox, Layers, Loader2, Package, Plus, Scissors, Search, Split, X,
+  Info, Inbox, Layers, Loader2, Package, Plus, Scissors, Search, Split, X,
 } from 'lucide-react'
 import {
   getKanbanMaquinas, getOpsDisponiblesMaquina, agregarOpsMaquina, quitarOpMaquina,
-  ordenarOpsMaquina, cambiarNivelMaquina, ponerParcialOp, quitarParcialOp,
-  type GrupoMaquina, type MaqColumna, type MaqOp, type NivelPrioridad,
+  ordenarOpsMaquina, cambiarNivelMaquina, ponerParcialOp, quitarParcialOp, getDetalleOpMaquina,
+  type GrupoMaquina, type MaqColumna, type MaqComponente, type MaqEtapa, type MaqOp, type NivelPrioridad,
 } from '../api/planning'
 import { useAuthStore, usePermiso } from '../store/auth'
 import Loading from './Loading'
@@ -67,14 +67,47 @@ const textoError = (err: unknown) => {
 
 // ── Tarjeta de OP ──────────────────────────────────────────────
 
+const ETAPAS: Record<MaqEtapa['etapa'], { letra: string; hecho: string; enCurso: string }> = {
+  impresion:  { letra: 'I', hecho: 'Impreso',    enCurso: 'Impresión en curso' },
+  troquelado: { letra: 'T', hecho: 'Troquelado', enCurso: 'Troquelado en curso' },
+}
+
+/** I (impreso) y T (troquelado) bajo el número de orden, según los componentes de
+ *  semiproceso de la OP en Siesa: verde = cumplido, ámbar = con entregas parciales. */
+function MarcasEtapa({ etapas }: { etapas?: MaqEtapa[] }) {
+  const hechas = (etapas ?? []).filter(e => e.estado !== 'pendiente')
+  return (
+    <>
+      {hechas.map(e => {
+        const info = ETAPAS[e.etapa]
+        const completo = e.estado === 'completo'
+        const titulo = `${completo ? info.hecho : info.enCurso}: ${fmtNum(e.entregado)} de ${fmtNum(e.cantidad)} entregadas`
+        return (
+          <span
+            key={e.etapa}
+            title={titulo}
+            aria-label={titulo}
+            className={`w-6 h-5 rounded text-[10px] font-bold flex items-center justify-center ${
+              completo ? 'bg-emerald-600 text-white' : 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-300'
+            }`}
+          >
+            {info.letra}
+          </span>
+        )
+      })}
+    </>
+  )
+}
+
 function TarjetaOp({
-  op, arrastrable, puedeEditar, onQuitar, onParcial,
+  op, arrastrable, puedeEditar, onQuitar, onParcial, onInfo,
 }: {
   op: MaqOp
   arrastrable: boolean
   puedeEditar: boolean
   onQuitar: () => void
   onParcial: () => void
+  onInfo: () => void
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
     useSortable({ id: op.op_docto, disabled: !arrastrable })
@@ -122,15 +155,31 @@ function TarjetaOp({
         {arrastrable && (
           <GripVertical size={15} className="mt-1 shrink-0 text-slate-300" aria-label="Arrastra para cambiar el orden" />
         )}
-        <span
-          title="Orden de trabajo en esta máquina"
-          className="shrink-0 w-6 h-6 mt-0.5 rounded-md bg-slate-800 text-white text-xs font-bold flex items-center justify-center tabular-nums"
-        >
-          {op.orden}
-        </span>
+        <div className="shrink-0 mt-0.5 flex flex-col items-center gap-1">
+          <span
+            title="Orden de trabajo en esta máquina"
+            className="w-6 h-6 rounded-md bg-slate-800 text-white text-xs font-bold flex items-center justify-center tabular-nums"
+          >
+            {op.orden}
+          </span>
+          <MarcasEtapa etapas={op.etapas} />
+        </div>
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-bold text-blue-700">OP {op.op_docto}</span>
+            <span className="inline-flex items-center gap-0.5 min-w-0">
+              <span className="text-xs font-bold text-blue-700">OP {op.op_docto}</span>
+              <button
+                type="button"
+                onMouseDown={e => e.stopPropagation()}
+                onTouchStart={e => e.stopPropagation()}
+                onClick={onInfo}
+                title="Ver detalle de la OP: pedido, cliente y estado de cada componente"
+                aria-label={`Detalle de la OP ${op.op_docto}`}
+                className="text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded p-0.5 transition-colors"
+              >
+                <Info size={12} />
+              </button>
+            </span>
             {etiqueta && (
               <span title={etiqueta.titulo} className={`text-[10px] px-1.5 py-0.5 rounded-full font-semibold uppercase tracking-wide ${etiqueta.clase}`}>
                 {etiqueta.texto}
@@ -275,7 +324,7 @@ function SelectorNivel({
 // ── Columna de máquina ─────────────────────────────────────────
 
 function ColumnaMaquina({
-  col, ops, puedeEditar, arrastrable, onNivel, onAgregar, onQuitar, onOrden, onParcial,
+  col, ops, puedeEditar, arrastrable, onNivel, onAgregar, onQuitar, onOrden, onParcial, onInfo,
 }: {
   col: MaqColumna
   ops: MaqOp[]
@@ -286,6 +335,7 @@ function ColumnaMaquina({
   onQuitar: (op_docto: number) => void
   onOrden: (doctos: number[]) => void
   onParcial: (op: MaqOp) => void
+  onInfo: (op: MaqOp) => void
 }) {
   // Las OPs con el parcial cumplido van al final, fuera del orden de trabajo (no se arrastran).
   const activas = ops.filter(o => !o.parcial_cumplido)
@@ -372,6 +422,7 @@ function ColumnaMaquina({
                   puedeEditar={puedeEditar}
                   onQuitar={() => onQuitar(op.op_docto)}
                   onParcial={() => onParcial(op)}
+                  onInfo={() => onInfo(op)}
                 />
               ))}
             </SortableContext>
@@ -391,6 +442,7 @@ function ColumnaMaquina({
                     puedeEditar={puedeEditar}
                     onQuitar={() => onQuitar(op.op_docto)}
                     onParcial={() => onParcial(op)}
+                    onInfo={() => onInfo(op)}
                   />
                 ))}
               </>
@@ -408,6 +460,147 @@ function ColumnaMaquina({
 }
 
 // ── Ventana "Parcial" ──────────────────────────────────────────
+
+// ── Detalle de la OP (botón de información) ────────────────────
+
+const COMPONENTE: Record<NonNullable<MaqComponente['etapa']>, { letra: string; nombre: string }> = {
+  impresion:  { letra: 'I', nombre: 'Impresión' },
+  troquelado: { letra: 'T', nombre: 'Troquelado' },
+  formacion:  { letra: 'F', nombre: 'Formación' },
+}
+
+const ESTADO_COMPONENTE: Record<MaqComponente['estado'], { texto: string; letra: string; barra: string; chip: string }> = {
+  completo:  { texto: 'Cumplido',     letra: 'bg-emerald-600 text-white', barra: 'bg-emerald-500', chip: 'bg-emerald-50 text-emerald-700' },
+  parcial:   { texto: 'En proceso',   letra: 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-300', barra: 'bg-amber-400', chip: 'bg-amber-50 text-amber-800' },
+  pendiente: { texto: 'Sin entregas', letra: 'bg-slate-100 text-slate-500', barra: 'bg-slate-300', chip: 'bg-slate-100 text-slate-600' },
+}
+
+const fmtFecha = (iso?: string | null) => (iso ? format(parseISO(iso), 'd MMM yyyy', { locale: es }) : '—')
+
+function DetalleOpModal({ op, cols, onClose }: { op: MaqOp; cols: MaqColumna[]; onClose: () => void }) {
+  // Bajo la llave del tablero: se refresca cuando cambian las OPs en Siesa.
+  const { data, isLoading, error } = useQuery({
+    queryKey: [...KANBAN_MAQUINAS_KEY, 'op', op.op_docto],
+    queryFn: () => getDetalleOpMaquina(op.op_docto),
+  })
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  // Máquinas del tablero que tienen programado el componente (las de la ruta del renglón).
+  const programadaEn = (ruta?: string | null) => cols.flatMap(c => {
+    const o = ruta && c.ruta_nombre === ruta ? c.ops.find(x => x.op_docto === op.op_docto) : undefined
+    return o ? [`${c.maquina_nombre} (#${o.orden})`] : []
+  })
+
+  return (
+    <div
+      className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+      onClick={e => { if (e.target === e.currentTarget) onClose() }}
+    >
+      <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-lg font-semibold text-slate-800 flex items-center gap-2">
+              <Info size={17} className="text-blue-600" /> OP {op.op_docto}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5 truncate" title={op.item ?? ''}>
+              {op.item || '—'}{(data?.marca ?? op.marca) ? ` · ${data?.marca ?? op.marca}` : ''}
+            </p>
+          </div>
+          <button type="button" onClick={onClose} title="Cerrar" className="text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg p-1 transition">
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="px-5 py-4 space-y-4 overflow-y-auto">
+          {isLoading && <Loading label="Cargando OP..." />}
+          {error && (
+            <p className="text-sm text-rose-700 bg-rose-50 rounded-lg px-3 py-2">No se pudo cargar la OP: {textoError(error)}</p>
+          )}
+          {data && (
+            <>
+              <dl className="grid grid-cols-2 gap-2">
+                {([
+                  ['Número de OP', String(data.op_docto)],
+                  ['Pedido (PK)', data.pedidos || 'Sin pedido en Siesa'],
+                  ['Cliente', data.clientes || '—'],
+                  ['Fecha de la OP', fmtFecha(data.fecha_docto)],
+                  ['Entrega', fmtFecha(data.fecha_entrega)],
+                ] as const).map(([k, v]) => (
+                  <div key={k} className={`rounded-xl bg-slate-50 border border-slate-100 px-3 py-2 min-w-0 ${k === 'Cliente' ? 'col-span-2' : ''}`}>
+                    <dt className="text-[11px] text-slate-500">{k}</dt>
+                    <dd className="text-sm font-semibold text-slate-800 break-words">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+
+              {!data.en_siesa && (
+                <p className="text-xs text-slate-600 bg-slate-100 rounded-lg px-3 py-2">
+                  Esta OP ya no sale en Siesa (cerrada): los datos son los últimos que se recibieron.
+                </p>
+              )}
+
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">Componentes</p>
+                <ol className="space-y-2">
+                  {data.componentes.map((c, i) => {
+                    const info = c.etapa ? COMPONENTE[c.etapa] : null
+                    const est = ESTADO_COMPONENTE[c.estado]
+                    const pct = c.cantidad > 0 ? Math.min((c.entregado / c.cantidad) * 100, 100) : 0
+                    const maquinas = programadaEn(c.ruta)
+                    return (
+                      <li key={i} className="rounded-xl border border-slate-200 p-3">
+                        <div className="flex items-start gap-2.5">
+                          <span className={`w-7 h-7 rounded-md text-xs font-bold flex items-center justify-center shrink-0 ${est.letra}`}>
+                            {info?.letra ?? '·'}
+                          </span>
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-sm font-semibold text-slate-800">{info?.nombre ?? 'Otro componente'}</p>
+                              <span className={`shrink-0 text-[11px] font-semibold px-1.5 py-0.5 rounded-md ${est.chip}`}>{est.texto}</span>
+                            </div>
+                            <p className="text-xs text-slate-500 truncate" title={[c.item, c.ruta].filter(Boolean).join(' · ')}>
+                              {c.item || '—'}{c.ruta ? ` · ${c.ruta}` : ''}
+                            </p>
+                            <div className="mt-2 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                              <div className={`h-full rounded-full ${est.barra}`} style={{ width: `${pct}%` }} />
+                            </div>
+                            <div className="mt-1 flex justify-between gap-2 text-[11px] text-slate-600 tabular-nums">
+                              <span>{fmtNum(c.entregado)} de {fmtNum(c.cantidad)} entregadas</span>
+                              <span>{c.pendiente > 0 ? `faltan ${fmtNum(c.pendiente)}` : 'sin pendiente'}</span>
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                              <span className="inline-flex items-center gap-1">
+                                <CalendarDays size={10} /> Terminación {fmtFecha(c.fecha_terminacion)}
+                              </span>
+                              {c.fecha_cumplida && (
+                                <span className="inline-flex items-center gap-1 text-emerald-700">
+                                  <CheckCircle2 size={10} /> Cumplido {fmtFecha(c.fecha_cumplida)}
+                                </span>
+                              )}
+                              {c.estado_siesa && <span>Siesa: {c.estado_siesa}</span>}
+                            </div>
+                            {maquinas.length > 0 && (
+                              <p className="mt-1 text-[11px] text-blue-700">Programada en {maquinas.join(', ')}</p>
+                            )}
+                          </div>
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ol>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
 
 function ParcialModal({
   col, op, onClose, onGuardado,
@@ -743,16 +936,16 @@ export default function KanbanMaquinas() {
   const [soloConOps, setSoloConOps] = useState(false)
   const [agregarA, setAgregarA] = useState<MaqColumna | null>(null)
   const [parcialDe, setParcialDe] = useState<{ col: MaqColumna; op: MaqOp } | null>(null)
+  const [infoDe, setInfoDe] = useState<MaqOp | null>(null)
 
   const { data: cols = [], isLoading, error } = useQuery({
     queryKey: KANBAN_MAQUINAS_KEY,
     queryFn: getKanbanMaquinas,
   })
 
-  // La programación también alimenta Proyección de Entregas y el KPI de OPs sin asignar.
+  // La programación también alimenta el KPI de OPs sin asignar.
   const refrescar = () => Promise.all([
     qc.invalidateQueries({ queryKey: KANBAN_MAQUINAS_KEY }),
-    qc.invalidateQueries({ queryKey: ['timeline'] }),
     qc.invalidateQueries({ queryKey: ['kpis'] }),
   ])
 
@@ -998,6 +1191,7 @@ export default function KanbanMaquinas() {
                     onQuitar={op_docto => mutQuitar.mutate({ maquina_id: col.maquina_id, op_docto })}
                     onOrden={doctos => mutOrden.mutate({ maquina_id: col.maquina_id, doctos })}
                     onParcial={op => setParcialDe({ col, op })}
+                    onInfo={setInfoDe}
                   />
                 ))}
               </div>
@@ -1009,6 +1203,7 @@ export default function KanbanMaquinas() {
       {agregarA && (
         <AgregarOpsModal col={agregarA} onClose={() => setAgregarA(null)} onAgregado={refrescar} />
       )}
+      {infoDe && <DetalleOpModal op={infoDe} cols={cols} onClose={() => setInfoDe(null)} />}
       {parcialDe && (
         <ParcialModal col={parcialDe.col} op={parcialDe.op} onClose={() => setParcialDe(null)} onGuardado={refrescar} />
       )}

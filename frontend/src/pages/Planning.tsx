@@ -7,16 +7,14 @@ import { CSS } from '@dnd-kit/utilities'
 import { getKanban, bulkKanbanPrioridades, cerrarOP, resetKanbanPrioridades, toggleKanbanCheck } from '../api/planning'
 import { invalidarConsultasDeOps, OPS_LIVE_KEY } from '../hooks/useOpsLive'
 import OpsLiveBadge from '../components/OpsLiveBadge'
-import { format, startOfWeek, addWeeks, subWeeks, parseISO } from 'date-fns'
+import { format, parseISO } from 'date-fns'
 import { es } from 'date-fns/locale'
 import {
   GripVertical, LayoutGrid, CalendarDays,
   Layers, Factory, Package, Clock, Inbox,
-  ChevronLeft, ChevronRight, CheckCircle2, Loader2, RotateCcw,
-  ListChecks, Search, X,
+  CheckCircle2, Loader2, RotateCcw,
+  Search, X,
 } from 'lucide-react'
-import DeliveryTimeline from '../components/DeliveryTimeline'
-import CierreMasivo from '../components/CierreMasivo'
 import KanbanMaquinas from '../components/KanbanMaquinas'
 import Loading from '../components/Loading'
 
@@ -259,13 +257,12 @@ const COLUMN_ACCENTS = [
   { bar: 'bg-cyan-400',    iconBg: 'bg-cyan-100',    iconText: 'text-cyan-600' },
 ]
 
-type TabPlaneacion = 'kanban' | 'maquinas' | 'timeline' | 'cierre'
-const TABS: TabPlaneacion[] = ['kanban', 'maquinas', 'timeline', 'cierre']
+type TabPlaneacion = 'kanban' | 'maquinas'
+const TABS: TabPlaneacion[] = ['kanban', 'maquinas']
 const TAB_KEY = 'kos_planeacion_tab'
 
 export default function Planning() {
   const qc = useQueryClient()
-  const [semana, setSemana] = useState(() => startOfWeek(new Date(), { weekStartsOn: 1 }))
 
   // Se recuerda la última pestaña (p. ej. quien abre a diario el Kanban por Máquina).
   const [tab, setTabState] = useState<TabPlaneacion>(() => {
@@ -446,68 +443,15 @@ export default function Planning() {
                   <Factory size={15} />
                   Kanban por Máquina
                 </button>
-                <button
-                  onClick={() => setTab('timeline')}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all ${
-                    tab === 'timeline'
-                      ? 'bg-white text-slate-800 shadow-sm'
-                      : 'text-white/80 hover:text-white hover:bg-white/10'
-                  }`}
-                >
-                  <CalendarDays size={15} />
-                  Proyección de Entregas
-                </button>
-                <button
-                  onClick={() => setTab('cierre')}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all ${
-                    tab === 'cierre'
-                      ? 'bg-white text-slate-800 shadow-sm'
-                      : 'text-white/80 hover:text-white hover:bg-white/10'
-                  }`}
-                >
-                  <ListChecks size={15} />
-                  Cierre Masivo
-                </button>
               </div>
 
               <OpsLiveBadge />
             </div>
           </div>
-
-          {tab === 'timeline' && (
-            <div className="flex items-center justify-center gap-3">
-              <button
-                onClick={() => setSemana(w => subWeeks(w, 1))}
-                className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 transition-all"
-              >
-                <ChevronLeft size={18} />
-              </button>
-              <div className="text-center px-6 py-3 bg-white/10 backdrop-blur-sm rounded-2xl border border-white/20 min-w-[260px]">
-                <p className="text-white font-semibold text-lg capitalize">
-                  {format(semana, "'Semana del' dd 'de' MMMM", { locale: es })}
-                </p>
-                <p className="text-blue-200 text-xs mt-0.5">
-                  {format(semana, 'yyyy', { locale: es })} · {format(semana, "dd/MM", { locale: es })} – {format(addWeeks(semana, 1), "dd/MM", { locale: es })}
-                </p>
-              </div>
-              <button
-                onClick={() => setSemana(w => addWeeks(w, 1))}
-                className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 transition-all"
-              >
-                <ChevronRight size={18} />
-              </button>
-            </div>
-          )}
         </div>
       </div>
 
       <div className="px-6 -mt-5 pb-10 max-w-full mx-auto space-y-6">
-        {tab === 'timeline' && (
-          <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
-            <DeliveryTimeline weekStart={semana} />
-          </div>
-        )}
-
         {tab === 'kanban' && isLoading && <Loading label="Cargando tablero..." />}
 
         {tab === 'kanban' && !isLoading && (
@@ -647,8 +591,6 @@ export default function Planning() {
         )}
 
         {tab === 'maquinas' && <KanbanMaquinas />}
-
-        {tab === 'cierre' && <CierreMasivo />}
       </div>
     </div>
   )
