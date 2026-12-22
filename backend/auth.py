@@ -84,6 +84,22 @@ def require_roles(*roles: str):
     return checker
 
 
+def tiene_permiso(db: Session, user: Usuario, modulo: str, accion: str = "puede_ver") -> bool:
+    """Como require_permiso pero sin error: para mostrar u ocultar partes de una respuesta."""
+    from models.planning import RolPermiso  # import local para evitar ciclos
+
+    if user.rol == "Administrador":
+        return True
+    if not user.rol_id:
+        return False
+    permiso = (
+        db.query(RolPermiso)
+        .filter(RolPermiso.rol_id == user.rol_id, RolPermiso.modulo == modulo)
+        .first()
+    )
+    return bool(permiso and getattr(permiso, accion, False))
+
+
 def require_permiso(modulo: str, accion: str = "puede_ver"):
     """Dependency factory para requerir un permiso granular del rol del usuario.
     'Administrador' siempre tiene acceso. Para los demás se consulta planeacion.rol_permisos.

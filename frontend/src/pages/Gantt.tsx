@@ -5,10 +5,11 @@ import {
   differenceInMinutes, differenceInDays, startOfDay,
 } from 'date-fns'
 import { es } from 'date-fns/locale'
-import { ChevronLeft, ChevronRight, ChevronDown, ChevronRight as ChevronRightSm, CalendarRange, Layers, GanttChartSquare, ListChecks, Loader2, X } from 'lucide-react'
-import { getGanttData } from '../api/gantt'
+import { ChevronLeft, ChevronRight, ChevronDown, ChevronRight as ChevronRightSm, CalendarRange, Layers, GanttChartSquare, ListChecks, Loader2, PackageCheck, X } from 'lucide-react'
+import { getGanttData, MINIMO_PEDIDOS_LISTOS } from '../api/gantt'
 import { cerrarOPsMasivo, resumenCierreMasivo } from '../api/planning'
 import Loading from '../components/Loading'
+import PedidosListos from '../components/PedidosListos'
 import { invalidarConsultasDeOps, OPS_LIVE_KEY } from '../hooks/useOpsLive'
 import { usePermiso } from '../store/auth'
 
@@ -31,6 +32,11 @@ type GanttOpDetalle = {
   fecha_fin_proyectada?: string | null
   clase: 'atrasada' | 'en_riesgo' | 'a_tiempo'
   color: string
+  // Solo con permiso valores_pedidos y en renglones de producto terminado.
+  valor_pendiente?: number | null
+  precio_unitario?: number | null
+  pedido?: string | null
+  valor_estado?: string | null
 }
 
 type GanttTarea = {
@@ -113,6 +119,36 @@ const fmtUnidades = (n: number): string => {
 
 const fmtFecha = (s?: string | null) => s ? format(new Date(s), 'dd MMM yyyy', { locale: es }) : '—'
 
+const PESOS = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 })
+const PRECIO = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 2 })
+
+// Por qué una OP de producto terminado no tiene valor (valor_estado del backend).
+const SIN_VALOR: Record<string, { texto: string; detalle: string }> = {
+  sin_pedido:           { texto: 'Sin pedido',           detalle: 'La OP no tiene pedido de venta en Siesa.' },
+  pedido_no_encontrado: { texto: 'Pedido no llega',      detalle: 'El pedido no sale en la consulta de pedidos de Siesa.' },
+  item_no_encontrado:   { texto: 'No está en el pedido', detalle: 'El ítem de la OP no aparece en su pedido.' },
+  ambiguo:              { texto: 'Precio ambiguo',       detalle: 'El pedido tiene este ítem en varios renglones con precios distintos.' },
+  sin_datos:            { texto: 'Sin conexión',         detalle: 'No se pudo consultar los pedidos en Siesa.' },
+}
+
+// Valor de lo que falta producir: unidades pendientes × precio unitario del pedido.
+function CeldaValor({ op }: { op: GanttOpDetalle }) {
+  if (!op.valor_estado) return null // semiproceso: el pedido no tiene su precio
+  if (op.valor_pendiente != null && op.precio_unitario != null) {
+    return (
+      <span title={`${op.unidades_pendientes.toLocaleString()} u × ${PRECIO.format(op.precio_unitario)} · pedido ${op.pedido}`}>
+        {PESOS.format(op.valor_pendiente)}
+      </span>
+    )
+  }
+  const info = SIN_VALOR[op.valor_estado] ?? { texto: '—', detalle: '' }
+  return (
+    <span className="text-slate-400" title={[info.detalle, op.pedido ? `Pedido ${op.pedido}.` : ''].filter(Boolean).join(' ')}>
+      {info.texto}
+    </span>
+  )
+}
+
 export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
   const [viewMode, setViewMode] = useState<ViewMode>('monthly')
   const [cursor, setCursor] = useState<Date>(() => startOfDay(new Date()))
@@ -145,11 +181,16 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
   const desde = format(rangeStart, "yyyy-MM-dd'T'00:00:00")
   const hasta = format(rangeEnd, "yyyy-MM-dd'T'23:59:59")
 
+  // La TV nunca pide valores en pesos; fuera de ella el backend decide según el permiso.
   const { data, isLoading } = useQuery({
-    queryKey: ['gantt', viewMode, desde, hasta],
-    queryFn: () => getGanttData({ desde, hasta }),
+    queryKey: ['gantt', viewMode, desde, hasta, kiosk ? 'tv' : 'app'],
+    queryFn: () => getGanttData({ desde, hasta, valores: !kiosk }),
     refetchInterval: kiosk ? 60_000 : false,
   })
+  const verValores = !kiosk && !!data?.valores_visibles
+  // Pestaña "Pedidos listos" (valores en pesos): solo con el permiso, nunca en la TV.
+  const [vista, setVista] = useState<'gantt' | 'pedidos'>('gantt')
+  const enPedidos = verValores && vista === 'pedidos'
 
   const recursos = useMemo<GanttRecurso[]>(() => data?.recursos ?? [], [data])
   const tareas: GanttTarea[] = data?.tareas ?? []
@@ -277,7 +318,35 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
       {!kiosk && (
       <div className="bg-gradient-to-br from-slate-800 via-blue-900 to-blue-800 px-6 pt-6 pb-10">
         <div className="max-w-full mx-auto">
+          {verValores && (
+            <div className="inline-flex rounded-xl border border-white/20 overflow-hidden bg-white/5 backdrop-blur-sm mb-5">
+              {([
+                ['gantt', 'Gantt', GanttChartSquare],
+                ['pedidos', 'Pedidos listos', PackageCheck],
+              ] as const).map(([clave, label, Icono]) => (
+                <button
+                  key={clave}
+                  onClick={() => setVista(clave)}
+                  className={`flex items-center gap-2 px-4 py-2 text-sm font-medium transition-all ${vista === clave ? 'bg-white text-slate-800' : 'text-white hover:bg-white/10'}`}
+                >
+                  <Icono size={16} /> {label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex items-start justify-between flex-wrap gap-4 mb-4">
+            {enPedidos ? (
+              <div>
+                <div className="flex items-center gap-2 mb-1">
+                  <PackageCheck size={20} className="text-blue-300" />
+                  <span className="text-blue-300 text-sm font-medium uppercase tracking-widest">Proyección de venta</span>
+                </div>
+                <h1 className="text-3xl font-bold text-white">Pedidos listos para despachar</h1>
+                <p className="text-blue-200 text-sm mt-1">
+                  Pedidos activos con el {MINIMO_PEDIDOS_LISTOS} % o más de lo pendiente ya hecho, sin importar si la cartera los tiene retenidos.
+                </p>
+              </div>
+            ) : (
             <div>
               <div className="flex items-center gap-2 mb-1">
                 <CalendarRange size={20} className="text-blue-300" />
@@ -288,6 +357,8 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                 Cada barra muestra los días hábiles necesarios, segmentados en atrasado, en riesgo y a tiempo.
               </p>
             </div>
+            )}
+            {!enPedidos && (
             <div className="flex items-center gap-2">
                 <div className="inline-flex rounded-xl border border-white/20 overflow-hidden bg-white/5 backdrop-blur-sm">
                   <button
@@ -328,8 +399,10 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                   </button>
                 )}
               </div>
+            )}
           </div>
 
+          {!enPedidos && (
           <div className="flex items-center justify-center gap-3">
             <button
               onClick={handlePrev}
@@ -354,15 +427,18 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
               <ChevronRight size={18} />
             </button>
           </div>
+          )}
         </div>
       </div>
       )}
 
       <div className={`px-6 max-w-full mx-auto space-y-6 ${kiosk ? 'pt-4 pb-10' : '-mt-5 pb-10'}`}>
 
-        {isLoading && <Loading label="Calculando carga..." />}
+        {enPedidos && <PedidosListos />}
 
-        {!isLoading && recursos.length === 0 && (
+        {!enPedidos && isLoading && <Loading label="Calculando carga..." />}
+
+        {!enPedidos && !isLoading && recursos.length === 0 && (
           <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-12 text-center">
             <GanttChartSquare size={40} className="mx-auto text-slate-200 mb-3" />
             <p className="text-slate-400 font-medium">Sin Rutas SIESA configuradas.</p>
@@ -370,7 +446,7 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
           </div>
         )}
 
-        {!isLoading && recursos.length > 0 && (
+        {!enPedidos && !isLoading && recursos.length > 0 && (
           <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
             {/* Leyenda */}
             <div className="flex flex-wrap items-center gap-4 px-5 py-3 border-b border-slate-100 bg-slate-50">
@@ -620,6 +696,11 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                                     <th className="px-2 py-1.5 font-semibold">OP</th>
                                     <th className="px-2 py-1.5 font-semibold">Item</th>
                                     <th className="px-2 py-1.5 font-semibold text-right">Pendiente</th>
+                                    {verValores && (
+                                      <th className="px-2 py-1.5 font-semibold text-right" title="Unidades pendientes × precio unitario del pedido (solo producto terminado)">
+                                        Valor pendiente
+                                      </th>
+                                    )}
                                     <th className="px-2 py-1.5 font-semibold text-right">Días</th>
                                     <th className="px-2 py-1.5 font-semibold">Entrega</th>
                                     <th className="px-2 py-1.5 font-semibold">Fin proyectado</th>
@@ -668,6 +749,11 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                                       <td className="px-2 py-1.5 text-right text-slate-700 tabular-nums">
                                         {op.unidades_pendientes.toLocaleString()}
                                       </td>
+                                      {verValores && (
+                                        <td className="px-2 py-1.5 text-right text-slate-700 tabular-nums whitespace-nowrap">
+                                          <CeldaValor op={op} />
+                                        </td>
+                                      )}
                                       <td className="px-2 py-1.5 text-right text-slate-700 tabular-nums">
                                         {op.dias_estimados.toFixed(2)}
                                       </td>
@@ -692,7 +778,7 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
       </div>
 
       {/* Barra flotante: el botón del encabezado queda arriba al bajar por la lista */}
-      {puedeCerrarOps && seleccionadas.length > 0 && (
+      {puedeCerrarOps && !enPedidos && seleccionadas.length > 0 && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 pl-5 pr-2 py-2 rounded-2xl bg-slate-900 text-white shadow-2xl border border-white/10">
           <span className="text-sm">
             <span className="font-bold tabular-nums">{seleccionadas.length}</span>{' '}

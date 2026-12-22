@@ -25,6 +25,7 @@ const MODULOS: { clave: string; label: string }[] = [
   { clave: 'usuarios',       label: 'Usuarios' },
   { clave: 'configuracion',  label: 'Configuración' },
   { clave: 'cerrar_op',      label: 'Cerrar OP' },
+  { clave: 'valores_pedidos', label: 'Valores de pedidos (Gantt)' },
 ]
 
 const ACCIONES: { key: keyof Permiso; label: string }[] = [

@@ -47,7 +47,7 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
 - **Schemas:** `backend/schemas/` — Pydantic v2 models per module (`auth`, `gantt`, `production`, `planning`, `maintenance`, `reports`, `roles`, `config`, `koski_ia`).
 - **Routers** (one file per module under `backend/routers/`):
   - `auth.py` — login, user CRUD, password reset (`/api/auth`).
-  - `gantt.py` — `/api/gantt` Gantt data assembly.
+  - `gantt.py` — `/api/gantt` Gantt data assembly; `/api/gantt/pedidos-listos` (see "Valores de pedidos en el Gantt" below).
   - `production.py` — `/api/production` orders, KPIs, machines, operators, production records.
   - `planning.py` — `/api/planning` board, kanban, asignaciones, paradas, capacidad, feasibility, timeline, kanban prioridades, integration with Siesa external API for closing OPs.
   - `kanban_maquinas.py` — `/api/planning/kanban-maquinas` Kanban por Máquina (see "Kanban por Máquina" below).
@@ -64,6 +64,7 @@ sqlcmd -S myappskos.database.windows.net -U kos -P "password" \
   - `ops_live.py` — **OPs en línea, solo API**. Rebuilds `planeacion.op_numeros_live` from the Siesa Connekta query `API_OPS_PRODUCCION` (`koscolombia_OrdenesProduccion`: one row per OP renglón with state, quantities, dates, `ruta_op`, pedidos, clientes). `dbo.op_numeros` (ETL, ~15 min delay, 2000-row cap) is no longer read. Match key per row: docto + tipo_inv + item; a matched row keeps its `Id` and any master data the API lacks (`ext1`, `ext2`, `lote`, `und_medida`, `id_item`, `bodega`, `cod_barras` — taken from the API automatically if the query adds columns with those names). New rows get `Id` = 1_000_000_000 + docto*100 + n. `created_at` = the OP's `Fecha_docto`. OPs that drop out of the API (closed/annulled in Siesa) are kept as history (`fuente='historial'`, `estados=3`, `estado_siesa='Cerrado'`) for `OPS_LIVE_RETENCION_DIAS`. A response with < 50% of the previous OPs is rejected unless the next one confirms it; if Siesa fails the table stays as is. Writes are a row diff (fast_executemany), guarded by `sp_getapplock` for multi-worker safety. Runs at startup, every `OPS_LIVE_INTERVALO_SEG` while the app has `/api` traffic (pauses after `OPS_LIVE_INACTIVIDAD_SEG` idle), right after `cerrar-op`/`cerrar-ops-masivo`, and on `POST /api/production/ops-live/sync`. Status: `GET /api/production/ops-live/estado`.
   - `cierre_ops.py` — closing OPs in Siesa (`API_CERRAR_OPS`): `cerrar_en_siesa(doctos)` sends the batch, falls back to one-by-one if Siesa rejects it, then syncs and confirms. Used by `cerrar-ops-masivo` and by `cierre_auto.py`.
   - `cierre_auto.py` — daily automatic OP closing (see "Cierre automático de OPs" below).
+  - `pedidos_ventas.py` — Siesa sales orders (`API_PEDIDOS_VENTAS`, Connekta `koscolombia_Pedidos_Ventas`, one row per pedido line). Kept **in memory only** (no table), refreshed in the background every `PEDIDOS_VENTAS_TTL_SEG`; the first request waits for Siesa (~2 s); if Siesa fails the last good copy is used. `precios_por_op()` and `pedidos_listos()` (see "Valores de pedidos en el Gantt").
   - `koski_ia_service.py` — Anthropic Claude agentic loop (anthropic SDK) with hybrid model (Haiku fast / Sonnet deep) and the `gerente-procesos` skill embedded in a cacheable system block.
   - `koski_ia_tools.py` — tool implementations + `ANTHROPIC_TOOLS` exposed to Claude (input_schema format).
 
@@ -95,7 +96,7 @@ Roles are **dynamic** (rows in `planeacion.roles`) with per-module permissions i
 
 Backend enforcement: `Depends(require_roles("Administrador", "Supervisor"))` on each route. Frontend uses `usePermiso(modulo)` from `store/auth.ts` to gate UI elements.
 
-The `MODULOS` list in `backend/routers/roles.py` is the source of truth for what modules can be permissioned. Current set: `dashboard`, `ordenes`, `gantt`, `planeacion`, `mantenimiento`, `reportes`, `usuarios`, `configuracion`, `koski_ia`.
+The `MODULOS` list in `backend/routers/roles.py` is the source of truth for what modules can be permissioned. Current set: `dashboard`, `ordenes`, `gantt`, `planeacion`, `mantenimiento`, `reportes`, `usuarios`, `configuracion`, `koski_ia`, plus capability permissions with no sidebar entry: `cerrar_op`, `indicadores`, `valores_pedidos` (seeded only for Administrador; other roles get them in Usuarios → Roles). `auth.tiene_permiso()` checks one without raising, to hide part of a response.
 
 ## Modules
 
@@ -125,6 +126,13 @@ The `MODULOS` list in `backend/routers/roles.py` is the source of truth for what
 - Exactly once per day across workers/instances/local dev on the same DB: `sp_getapplock('kos_cierre_auto')` + a check for today's `programado` run inside the lock. If the app was down at 07:00 it runs at the next startup that day (enable Azure "Always On"). A run in `error` (nothing closed) retries every 15 min, max 4 per day; `ok`/`parcial` count as done.
 - UI: panel `components/CierreAutomatico.tsx` (was at the top of Planeación → Cierre Masivo; that tab is no longer shown, so the panel is not reachable from the UI right now; the daily run is unaffected): schedule, OPs that qualify now, run history, "Ejecutar ahora" (manual run, does not replace the scheduled one). Endpoints: `GET /api/planning/cierre-auto`, `POST /api/planning/cierre-auto/ejecutar` (permission `cerrar_op`).
 
+### Valores de pedidos en el Gantt
+- Everything here needs the permission `valores_pedidos` (Administrador always) and is never shown on the TV: `/api/gantt?valores=true` only fills values if `tiene_permiso(...)`, the kiosk Gantt asks `valores=false`, and the frontend shows the column/tab only when the response says `valores_visibles`.
+- **Columna "Valor pendiente"** (OP table of each centro): only on product renglones (`IN1430K*`); semiproceso rows stay empty. Value = `unidades_pendientes` × unit price of the OP's pedido line. Matching (`precios_por_op`): pedido key from `OpNumero.pedidos` ("001-PK-00020838") → lines whose `Descripción` equals the OP item (annulled ones only if nothing else) → if prices differ, by marca (code→description learned from OPs with `ext1`) and then by quantity. `valor_estado`: `ok` | `sin_pedido` | `pedido_no_encontrado` | `item_no_encontrado` | `ambiguo` | `sin_datos`.
+- **Pestaña "Pedidos listos"** (`components/PedidosListos.tsx`, `GET /api/gantt/pedidos-listos?minimo=80`): active pedidos (some line not Cumplido/Anulado with pending units; cartera state not considered) whose items with OP are ≥ 80 % ready. Per (pedido, item): `listo` = min(pending, max(units finished by its OPs − units already dispatched, stock in warehouse)); OPs = product renglones of OPs carrying that pedido and item, open or closed. Items without OP are shown apart and don't count. Value = `listo` × price. Checkbox filters (frontend only): Retenidos / Aprobados (OR between them) × Atrasados (entrega vencida), with count and value per checkbox.
+- Pedidos API columns: Fecha, CO, Tipo Docto, Consec Docto, Item Ext (one per item+marca+calibre), Descripción, Marca and Calibre (codes), Estado (Aprobado, Retenido, Comprometido, En elaboración, Cumplido, Anulado — per line), Fecha Entrega, Fecha Cumplido, Cliente, Vendedor, Cantidad Pedida / Remisionada / Pendiente, Existencia Actual Bodega, Precio Unitario Base, Valor Subtotal (pedida × precio), Valor Subtotal Pendiente (pendiente × precio).
+- Known gap (Dec 2026): the Connekta query only returns lines with `Fecha` in the last ~60 days and leaves out some open pedidos referenced by open OPs (e.g. PK 20604, 20605) → those OPs show "Pedido no llega". Fix belongs in the Siesa query.
+
 ### Kanban por Máquina
 - The Planeación page, "Kanban por Máquina" (`components/KanbanMaquinas.tsx`, router `routers/kanban_maquinas.py`). One column per machine with `rutas_siesa_id`, except machines in state "No Disponible" (hidden; "En Mantenimiento" ones are shown dimmed); the daily work order of each machine.
 - OPs are scheduled by hand ("+ Agregar OP" lists open OPs of the machine's route) and stored in `planeacion.asignaciones` (`prioridad` = work order, 1 = next; `fecha_inicio_plan` = when assigned, `fecha_fin_plan` from pending units / `capacidad_hora`). That table also feeds the timeline's machine column and the `sin_asignar` KPI.
@@ -147,6 +155,8 @@ KOSKI_IA_MODEL_DEEP=claude-sonnet-4-6           # optional, default Sonnet 4.6
 API_CERRAR_OPS=<URL>               # Siesa external API for closing OPs (planning router)
 API_RUTAS_SIESA=<URL>              # Siesa Connekta ejecutarconsulta koscolombia_MF_Rutas (config → "Actualizar desde Siesa")
 API_OPS_PRODUCCION=<URL>           # Siesa Connekta koscolombia_OrdenesProduccion (OPs en línea); used as-is, ending in "&paginacion"
+API_PEDIDOS_VENTAS=<URL>           # Siesa Connekta koscolombia_Pedidos_Ventas (valores de pedidos en el Gantt); used as-is
+PEDIDOS_VENTAS_TTL_SEG=600         # optional: how long the in-memory copy of the pedidos is used before refreshing
 ConniKey=...                       # CONNI_KEY / CONNI_TOKEN also accepted
 ConniToken=...
 OPS_LIVE_INTERVALO_SEG=60          # optional: background sync interval

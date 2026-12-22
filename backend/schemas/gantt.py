@@ -16,6 +16,12 @@ class GanttOpDetalle(BaseModel):
     fecha_fin_proyectada: Optional[datetime] = None  # cuándo terminaría si se ejecutan en orden
     clase: str                            # "atrasada" | "en_riesgo" | "a_tiempo"
     color: str
+    # Valor según el pedido de venta: solo con permiso valores_pedidos y solo en
+    # renglones de producto terminado (en semiproceso quedan en None).
+    valor_pendiente: Optional[float] = None   # unidades_pendientes × precio_unitario
+    precio_unitario: Optional[float] = None
+    pedido: Optional[str] = None              # pedido del que sale el precio (001-PK-00020838)
+    valor_estado: Optional[str] = None        # ok | sin_pedido | sin_datos | pedido_no_encontrado | item_no_encontrado | ambiguo
 
 
 class GanttTarea(BaseModel):
@@ -65,6 +71,45 @@ class GanttDataOut(BaseModel):
     tareas: List[GanttTarea]
     desde: datetime
     hasta: datetime
+    valores_visibles: bool = False        # True: las OPs traen valor_* (permiso valores_pedidos)
+
+
+class PedidoListoItem(BaseModel):
+    """Un ítem de un pedido listo (sus renglones agrupados por descripción)."""
+    item: str
+    marcas: List[str] = []
+    ops: List[int] = []                       # OPs del pedido y el ítem; vacía = sin OP (no cuenta)
+    cantidad_op: int = 0
+    producido: int = 0                        # unidades terminadas de esas OPs
+    despachado: float = 0                     # unidades ya despachadas (remisionadas) del ítem
+    pendiente: float = 0                      # unidades que faltan despachar
+    existencia: float = 0                     # en bodega según Siesa (ítem + marca)
+    listo: Optional[float] = None             # hechas y sin despachar, hasta lo pendiente; None sin OP
+    avance: Optional[float] = None            # listo ÷ pendiente (0–1)
+    valor_pendiente: float = 0                # Valor Subtotal Pendiente
+    valor_listo: Optional[float] = None       # listo × precio
+    fecha_entrega: Optional[datetime] = None
+
+
+class PedidoListo(BaseModel):
+    """Pedido activo que ya tiene hecho al menos el mínimo de lo que falta despachar."""
+    pedido: str                               # 001-PK-00020902
+    cliente: Optional[str] = None
+    vendedor: Optional[str] = None
+    fecha_entrega: Optional[datetime] = None  # la más próxima de sus renglones pendientes
+    estados: List[str] = []                   # de sus renglones pendientes: Aprobado, Retenido…
+    avance: float                             # 0–1: Σ listo ÷ Σ pendiente de sus ítems con OP
+    valor_listo: float                        # lo listo para despachar de los ítems con OP
+    valor_pendiente: float                    # todo lo que falta despachar de esos ítems
+    valor_sin_op: float = 0                   # ítems sin OP (no se suman)
+    items: List[PedidoListoItem] = []
+
+
+class PedidosListosOut(BaseModel):
+    minimo: float                             # 0–1
+    pedidos: List[PedidoListo] = []
+    actualizado: Optional[datetime] = None    # última consulta buena a Siesa (UTC)
+    error: Optional[str] = None
 
 
 class CapacidadMaquinaItem(BaseModel):

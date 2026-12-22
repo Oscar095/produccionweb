@@ -25,6 +25,7 @@ from schemas.gantt import (
     CapacidadesDataOut, CapacidadMaquinaItem, CapacidadTendenciaPunto,
 )
 from services.working_hours import add_operative_hours, _next_business_start, operative_hours_between
+from services import pedidos_ventas
 
 
 COLOR_ATRASADO = "#EF4444"   # rojo
@@ -47,15 +48,23 @@ def _dedupe_ops_por_docto(rows: List[OpNumero]) -> List[OpNumero]:
     return list(by_docto.values())
 
 
+def _es_producto(op: OpNumero) -> bool:
+    """Renglón de producto terminado (IN1430K*), el único que tiene precio en el pedido."""
+    return "1430K" in (op.tipo_inv or "").upper()
+
+
 def get_gantt_data(
     db: Session,
     desde: datetime,
     hasta: datetime,
     maquina_ids: Optional[List[int]] = None,   # ignorado en este modelo
     incluir_sin_maquinas: bool = False,
+    incluir_valores: bool = False,
 ) -> GanttDataOut:
     """Una fila por ruta activa. Las rutas sin máquinas asignadas no tienen capacidad
-    y se omiten (el Gantt queda más limpio), salvo con incluir_sin_maquinas=True."""
+    y se omiten (el Gantt queda más limpio), salvo con incluir_sin_maquinas=True.
+    incluir_valores: valor de lo que falta producir en los renglones de producto
+    terminado (precio del pedido de venta en Siesa); solo con permiso valores_pedidos."""
     rutas = (
         db.query(RutaSiesa)
         .filter(RutaSiesa.activo == True)  # noqa: E712
@@ -93,6 +102,11 @@ def get_gantt_data(
         if not key:
             continue
         ops_por_ruta_raw.setdefault(key, []).append(op)
+
+    precios = (
+        pedidos_ventas.precios_por_op(db, [op for op in ops_rows if _es_producto(op)])
+        if incluir_valores else {}
+    )
 
     hoy = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     inicio_barra = _next_business_start(hoy)
@@ -168,6 +182,17 @@ def get_gantt_data(
             if entrega and (fecha_entrega_min is None or entrega < fecha_entrega_min):
                 fecha_entrega_min = entrega
 
+            # Valor de lo que falta producir (solo producto terminado; semiproceso sin valor).
+            cruce = precios.get(op.Id) if _es_producto(op) else None
+            valor = {}
+            if cruce is not None:
+                valor = dict(
+                    valor_pendiente=round(pend * cruce.precio, 2) if cruce.precio is not None else None,
+                    precio_unitario=cruce.precio,
+                    pedido=cruce.pedido,
+                    valor_estado=cruce.estado,
+                )
+
             op_detalles.append(GanttOpDetalle(
                 docto=op.docto,
                 item=op.item,
@@ -180,6 +205,7 @@ def get_gantt_data(
                 fecha_fin_proyectada=fin_op if cap_hora_total > 0 else None,
                 clase=clase,
                 color=color,
+                **valor,
             ))
 
             cursor = fin_op  # avanza la cola
@@ -269,7 +295,8 @@ def get_gantt_data(
             fecha_entrega_min=fecha_entrega_min,
         ))
 
-    return GanttDataOut(recursos=recursos, tareas=tareas, desde=desde, hasta=hasta)
+    return GanttDataOut(recursos=recursos, tareas=tareas, desde=desde, hasta=hasta,
+                        valores_visibles=incluir_valores)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

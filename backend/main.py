@@ -279,6 +279,26 @@ def startup():
     except Exception as e:
         print(f"[startup] ERROR sembrando permiso indicadores: {e}")
 
+    # Seed idempotente del permiso valores_pedidos (valor pendiente de las OPs en el
+    # Gantt, según el pedido de venta) SOLO para el rol Administrador.
+    try:
+        from database import SessionLocal
+        with SessionLocal() as session:
+            admin = session.query(Rol).filter(Rol.nombre == "Administrador").first()
+            if admin and "valores_pedidos" not in {p.modulo for p in admin.permisos}:
+                session.add(RolPermiso(
+                    rol_id=admin.id,
+                    modulo="valores_pedidos",
+                    puede_ver=True,
+                    puede_crear=False,
+                    puede_editar=False,
+                    puede_eliminar=False,
+                ))
+                session.commit()
+                print("[startup] seed permiso valores_pedidos para Administrador OK")
+    except Exception as e:
+        print(f"[startup] ERROR sembrando permiso valores_pedidos: {e}")
+
 
 _tareas_fondo: set = set()
 
