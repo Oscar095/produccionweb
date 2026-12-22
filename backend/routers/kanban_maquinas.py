@@ -375,7 +375,7 @@ def get_kanban_maquinas(db: Session = Depends(get_db), _=Depends(puede_ver)):
                 orden=orden,
                 item=op.item,
                 marca=op.marca,
-                calibre=op.ext1,
+                calibre=_txt(op.ext2) or None,
                 clientes=op.clientes,
                 cantidad=op.cantidad,
                 cant_consumida=op.cant_consumida,
@@ -471,11 +471,16 @@ def detalle_op(op_docto: int, db: Session = Depends(get_db), _=Depends(puede_ver
         v = getattr(producto, campo)
         return v if v else next((getattr(op, campo) for op in filas if getattr(op, campo)), None)
 
+    # Calibre = ext2 (código de Siesa, p. ej. K012). La consulta de OPs no lo trae: solo lo
+    # tienen las OPs heredadas de dbo.op_numeros o si la consulta agrega la columna.
+    calibre = next((c for c in (_txt(op.ext2) for op in (producto, *filas)) if c), None)
+
     return MaqOpDetalleOut(
         op_docto=op_docto,
         pedidos=dato("pedidos"),
         clientes=dato("clientes"),
         marca=dato("marca"),
+        calibre=calibre,
         fecha_docto=min((op.created_at for op in filas if op.created_at), default=None),
         fecha_entrega=producto.f851_fecha_terminacion,
         en_siesa=any(_txt(op.fuente) != "historial" for op in filas),

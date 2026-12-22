@@ -525,15 +525,20 @@ function DetalleOpModal({ op, cols, onClose }: { op: MaqOp; cols: MaqColumna[]; 
             <>
               <dl className="grid grid-cols-2 gap-2">
                 {([
-                  ['Número de OP', String(data.op_docto)],
-                  ['Pedido (PK)', data.pedidos || 'Sin pedido en Siesa'],
-                  ['Cliente', data.clientes || '—'],
-                  ['Fecha de la OP', fmtFecha(data.fecha_docto)],
-                  ['Entrega', fmtFecha(data.fecha_entrega)],
-                ] as const).map(([k, v]) => (
-                  <div key={k} className={`rounded-xl bg-slate-50 border border-slate-100 px-3 py-2 min-w-0 ${k === 'Cliente' ? 'col-span-2' : ''}`}>
+                  { k: 'Número de OP', v: String(data.op_docto) },
+                  // La consulta de OPs de Siesa no trae el calibre: solo lo tienen las OPs antiguas.
+                  {
+                    k: 'Calibre', v: data.calibre || 'No llega de Siesa', tenue: !data.calibre,
+                    title: data.calibre ? undefined : 'La consulta de OPs de Siesa no envía el calibre; solo lo tienen las OPs anteriores.',
+                  },
+                  { k: 'Pedido (PK)', v: data.pedidos || 'Sin pedido en Siesa', ancho: true },
+                  { k: 'Cliente', v: data.clientes || '—', ancho: true },
+                  { k: 'Fecha de la OP', v: fmtFecha(data.fecha_docto) },
+                  { k: 'Entrega', v: fmtFecha(data.fecha_entrega) },
+                ] as { k: string; v: string; ancho?: boolean; tenue?: boolean; title?: string }[]).map(({ k, v, ancho, tenue, title }) => (
+                  <div key={k} title={title} className={`rounded-xl bg-slate-50 border border-slate-100 px-3 py-2 min-w-0 ${ancho ? 'col-span-2' : ''}`}>
                     <dt className="text-[11px] text-slate-500">{k}</dt>
-                    <dd className="text-sm font-semibold text-slate-800 break-words">{v}</dd>
+                    <dd className={`text-sm break-words ${tenue ? 'font-normal text-slate-400' : 'font-semibold text-slate-800'}`}>{v}</dd>
                   </div>
                 ))}
               </dl>

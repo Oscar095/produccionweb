@@ -280,7 +280,7 @@ def get_kanban(
                 op_docto=op.docto,
                 item=op.item,
                 marca=op.marca,
-                calibre=op.ext1,
+                calibre=op.ext2,
                 cantidad=op.cantidad,
                 cant_consumida=op.cant_consumida,
                 estado_op=estado_op,

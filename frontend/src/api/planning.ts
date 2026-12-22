@@ -170,6 +170,7 @@ export type MaqOpDetalle = {
   pedidos?: string | null        // pedido(s) PK
   clientes?: string | null
   marca?: string | null
+  calibre?: string | null        // código de Siesa (K012…); null si la consulta no lo trae
   fecha_docto?: string | null
   fecha_entrega?: string | null
   en_siesa: boolean              // false: ya no sale en la API (cerrada)

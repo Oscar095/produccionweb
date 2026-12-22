@@ -252,6 +252,7 @@ class MaqOpDetalleOut(BaseModel):
     pedidos: Optional[str] = None              # pedido(s) PK relacionados
     clientes: Optional[str] = None
     marca: Optional[str] = None
+    calibre: Optional[str] = None              # ext2 (código, p. ej. K012); None si Siesa no lo envía
     fecha_docto: Optional[datetime] = None     # fecha de la OP en Siesa
     fecha_entrega: Optional[datetime] = None   # terminación del producto terminado
     en_siesa: bool = True                      # False: ya no sale en la API (cerrada)

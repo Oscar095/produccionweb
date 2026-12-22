@@ -66,7 +66,9 @@ COLS = [c.name for c in _TABLA.columns]
 # (sin distinguir mayúsculas), se usa; si no, se conserva el valor anterior.
 _CAMPOS_OPCIONALES: dict[str, tuple[str, ...]] = {
     "ext1": ("ext1", "id_ext1", "id_ext1_detalle", "id_extension1"),
-    "ext2": ("ext2", "id_ext2", "id_ext2_detalle", "id_extension2"),
+    # ext2 = calibre (K010, K012…); también se acepta la descripción si la consulta la trae
+    "ext2": ("ext2", "id_ext2", "id_ext2_detalle", "id_extension2",
+             "calibre", "desc_normal_detalle_ext2", "desc_ext2"),
     "lote": ("lote", "id_lote"),
     "und_medida": ("und_medida", "unidad_medida", "id_unidad_medida"),
     "id_item": ("id_item",),

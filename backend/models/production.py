@@ -72,8 +72,8 @@ class OpNumero(Base):
     marca         = Column(UnicodeText)
     docto         = Column(Integer, nullable=False, index=True)   # número de OP
     tipo_inv      = Column(Unicode(50))
-    ext1          = Column(Unicode(100))               # referencia/color
-    ext2          = Column(Unicode(100))               # máquina sugerida
+    ext1          = Column(Unicode(100))               # código de la marca (K001 = BLANCO…)
+    ext2          = Column(Unicode(100))               # calibre (código: K010, K012, K013, K016…)
     bodega        = Column(Integer)
     und_medida    = Column(Unicode(50))
     lote          = Column(Unicode(50))
