@@ -97,6 +97,19 @@ const CLASE_LABEL: Record<GanttOpDetalle['clase'], string> = {
   a_tiempo:   'A tiempo',
 }
 
+const COLOR_CLASE: Record<GanttOpDetalle['clase'], string> = {
+  atrasada:   COLOR_ATRASADO,
+  en_riesgo:  COLOR_RIESGO,
+  a_tiempo:   COLOR_A_TIEMPO,
+}
+
+// Entradas de la leyenda que filtran las OPs por clase ('Sin carga' es del centro, no filtra).
+const CLASE_DE_ESTADO: Partial<Record<string, GanttOpDetalle['clase']>> = {
+  'Atrasado':  'atrasada',
+  'En riesgo': 'en_riesgo',
+  'A tiempo':  'a_tiempo',
+}
+
 const DAY_INITIALS: Record<number, string> = {
   1: 'L', 2: 'M', 3: 'X', 4: 'J', 5: 'V', 6: 'S', 0: 'D',
 }
@@ -121,6 +134,8 @@ const fmtFecha = (s?: string | null) => s ? format(new Date(s), 'dd MMM yyyy', {
 
 const PESOS = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 })
 const PRECIO = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 2 })
+// Etiqueta de la barra: $132,9 M, $850 k
+const PESOS_CORTO = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', notation: 'compact', maximumFractionDigits: 1 })
 
 // Por qué una OP de producto terminado no tiene valor (valor_estado del backend).
 const SIN_VALOR: Record<string, { texto: string; detalle: string }> = {
@@ -129,6 +144,40 @@ const SIN_VALOR: Record<string, { texto: string; detalle: string }> = {
   item_no_encontrado:   { texto: 'No está en el pedido', detalle: 'El ítem de la OP no aparece en su pedido.' },
   ambiguo:              { texto: 'Precio ambiguo',       detalle: 'El pedido tiene este ítem en varios renglones con precios distintos.' },
   sin_datos:            { texto: 'Sin conexión',         detalle: 'No se pudo consultar los pedidos en Siesa.' },
+}
+
+// Fila de total del listado de OPs de un centro (solo las que se ven con el filtro).
+function FilaTotal({ ops, conCasilla, conValor, filtrado }: {
+  ops: GanttOpDetalle[]; conCasilla: boolean; conValor: boolean; filtrado: boolean
+}) {
+  const unidades = ops.reduce((s, o) => s + o.unidades_pendientes, 0)
+  const producto = ops.filter(o => o.valor_estado) // renglones de producto terminado
+  const valor = producto.reduce((s, o) => s + (o.valor_pendiente ?? 0), 0)
+  const sinValor = producto.filter(o => o.valor_pendiente == null).length
+  return (
+    <tfoot>
+      <tr className="border-t-2 border-slate-300 font-semibold text-slate-700">
+        {conCasilla && <td />}
+        <td className="px-2 py-2" colSpan={3}>
+          Total · {ops.length} OP{ops.length === 1 ? '' : 's'}{filtrado ? ' (filtradas)' : ''}
+        </td>
+        <td className="px-2 py-2 text-right tabular-nums">{unidades.toLocaleString()}</td>
+        {conValor && (
+          <td className="px-2 py-2 text-right tabular-nums whitespace-nowrap">
+            {producto.length
+              ? PESOS.format(valor)
+              : <span className="font-normal text-slate-400" title="El semiproceso no tiene precio en el pedido">—</span>}
+            {sinValor > 0 && (
+              <span className="block text-[10px] font-normal text-slate-400" title="OPs sin pedido o cuyo pedido no llega de Siesa">
+                {sinValor} sin valor
+              </span>
+            )}
+          </td>
+        )}
+        <td colSpan={3} />
+      </tr>
+    </tfoot>
+  )
 }
 
 // Valor de lo que falta producir: unidades pendientes × precio unitario del pedido.
@@ -195,19 +244,36 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
   const recursos = useMemo<GanttRecurso[]>(() => data?.recursos ?? [], [data])
   const tareas: GanttTarea[] = data?.tareas ?? []
 
+  // Filtro desde la leyenda: clases de OP a mostrar (vacío = todas).
+  const [clasesVer, setClasesVer] = useState<Set<GanttOpDetalle['clase']>>(new Set())
+  const filtrando = clasesVer.size > 0
+  const alternarClase = (c: GanttOpDetalle['clase']) => setClasesVer(prev => {
+    const next = new Set(prev)
+    if (next.has(c)) next.delete(c); else next.add(c)
+    return next
+  })
+  const visiblesDe = (rec: GanttRecurso) => (filtrando ? rec.ops.filter(o => clasesVer.has(o.clase)) : rec.ops)
+
   // Ordenar las filas por nivel de ocupación (días de carga) de mayor a menor.
   // Las tareas se emparejan por ruta_id, así que reordenar las filas es suficiente.
-  const recursosOrdenados = useMemo(
-    () => [...recursos].sort((a, b) => b.dias_estimados - a.dias_estimados),
-    [recursos],
-  )
+  // Con filtro, solo los centros que tienen alguna OP de esas clases.
+  const recursosOrdenados = useMemo(() => {
+    const orden = [...recursos].sort((a, b) => b.dias_estimados - a.dias_estimados)
+    return clasesVer.size ? orden.filter(r => r.ops.some(o => clasesVer.has(o.clase))) : orden
+  }, [recursos, clasesVer])
+
+  // Valor pendiente de lo que se está viendo (con el filtro de la leyenda).
+  const valorVisible = recursosOrdenados.reduce(
+    (s, r) => s + visiblesDe(r).reduce((t, o) => t + (o.valor_pendiente ?? 0), 0), 0)
 
   // Solo cuentan las OPs seleccionadas que siguen en el Gantt (si otra persona las
-  // cerró o Siesa ya no las trae, se descartan solas de la selección).
+  // cerró o Siesa ya no las trae, se descartan solas de la selección) y que se ven
+  // con el filtro de la leyenda: nunca se cierra una OP que no está a la vista.
   const seleccionadas = useMemo(() => {
-    const visibles = new Set(recursos.flatMap(r => r.ops.map(o => o.docto)))
+    const visibles = new Set(recursos.flatMap(r =>
+      r.ops.filter(o => !clasesVer.size || clasesVer.has(o.clase)).map(o => o.docto)))
     return [...seleccion].filter(d => visibles.has(d)).sort((a, b) => a - b)
-  }, [recursos, seleccion])
+  }, [recursos, seleccion, clasesVer])
 
   const toggleOp = (docto: number) => {
     setSeleccion(prev => {
@@ -217,11 +283,12 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
     })
   }
 
-  const toggleTodasDelCentro = (rec: GanttRecurso) => {
+  // Marca o desmarca las OPs del centro que están a la vista (respeta el filtro).
+  const toggleTodasDelCentro = (ops: GanttOpDetalle[]) => {
     setSeleccion(prev => {
       const next = new Set(prev)
-      const todas = rec.ops.every(o => next.has(o.docto))
-      for (const o of rec.ops) {
+      const todas = ops.every(o => next.has(o.docto))
+      for (const o of ops) {
         if (todas) next.delete(o.docto); else next.add(o.docto)
       }
       return next
@@ -268,7 +335,7 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
     if (endMins <= 0 || startMins >= totalMins) return null
     const left = (startMins / totalMins) * 100
     const width = Math.max(((endMins - startMins) / totalMins) * 100, 0.5)
-    return { left: `${left}%`, width: `${width}%` }
+    return { left: `${left}%`, width: `${width}%`, fin: left + width } // fin: % donde termina
   }
 
   // Posición vertical de "hoy" dentro del grid (% sobre el ancho del rango).
@@ -448,24 +515,68 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
 
         {!enPedidos && !isLoading && recursos.length > 0 && (
           <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
-            {/* Leyenda */}
-            <div className="flex flex-wrap items-center gap-4 px-5 py-3 border-b border-slate-100 bg-slate-50">
+            {/* Leyenda: Atrasado / En riesgo / A tiempo filtran las OPs (casillas) */}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3 border-b border-slate-100 bg-slate-50">
               <span className="text-xs text-slate-400 font-medium uppercase tracking-wide">Leyenda:</span>
-              {Object.entries(ESTADO_LABEL).map(([k, v]) => (
-                <span key={k} className="flex items-center gap-1.5 text-xs text-slate-600">
-                  <span className="w-3 h-3 rounded-sm inline-block" style={{ backgroundColor: v.color }} />
-                  {v.label}
+              {Object.entries(ESTADO_LABEL).map(([k, v]) => {
+                const clase = CLASE_DE_ESTADO[k]
+                if (!clase) {
+                  return (
+                    <span key={k} className="flex items-center gap-1.5 text-xs text-slate-600">
+                      <span className="w-3 h-3 rounded-sm inline-block" style={{ backgroundColor: v.color }} />
+                      {v.label}
+                    </span>
+                  )
+                }
+                const activo = clasesVer.has(clase)
+                const n = recursos.reduce((s, r) => s + r.ops.filter(o => o.clase === clase).length, 0)
+                return (
+                  <label
+                    key={k}
+                    title={activo ? `Quitar el filtro "${v.label}"` : `Ver solo las OPs en "${v.label}"`}
+                    className={`flex items-center gap-1.5 text-xs px-2 py-1 -my-1 rounded-lg border cursor-pointer select-none transition ${
+                      activo ? 'bg-white border-slate-300 shadow-sm text-slate-800 font-semibold' : 'border-transparent text-slate-600 hover:bg-white'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={activo}
+                      onChange={() => alternarClase(clase)}
+                      className="w-3.5 h-3.5 cursor-pointer"
+                      style={{ accentColor: v.color }}
+                    />
+                    <span className="w-3 h-3 rounded-sm inline-block" style={{ backgroundColor: v.color }} />
+                    {v.label}
+                    <span className="font-normal text-slate-400 tabular-nums">({n})</span>
+                  </label>
+                )
+              })}
+              {filtrando && (
+                <button type="button" onClick={() => setClasesVer(new Set())} className="text-xs text-blue-600 hover:underline">
+                  Ver todas
+                </button>
+              )}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 ml-auto">
+                {verValores && (
+                  <span className="text-xs text-slate-600" title="Suma del valor pendiente de las OPs que se están viendo">
+                    Valor pendiente{filtrando ? ' (filtrado)' : ''}:{' '}
+                    <span className="font-bold text-slate-800 tabular-nums">{PESOS.format(valorVisible)}</span>
+                  </span>
+                )}
+                <span className="flex items-center gap-1.5 text-xs text-slate-500">
+                  <span className="w-2.5 h-2.5 rounded-sm inline-block bg-slate-300" />
+                  Sáb / Dom (sin producción)
                 </span>
-              ))}
-              <span className="flex items-center gap-1.5 text-xs text-slate-500 ml-auto">
-                <span className="w-2.5 h-2.5 rounded-sm inline-block bg-slate-300" />
-                Sáb / Dom (sin producción)
-              </span>
-              <span className="flex items-center gap-1.5 text-xs text-slate-500">
-                <span className="w-[2px] h-3 inline-block bg-blue-600" />
-                Hoy
-              </span>
+                <span className="flex items-center gap-1.5 text-xs text-slate-500">
+                  <span className="w-[2px] h-3 inline-block bg-blue-600" />
+                  Hoy
+                </span>
+              </div>
             </div>
+
+            {filtrando && recursosOrdenados.length === 0 && (
+              <p className="px-5 py-8 text-center text-sm text-slate-400">Ningún centro tiene OPs con ese filtro.</p>
+            )}
 
             <div className="overflow-x-auto">
               <div style={{ minWidth: gridWidth }}>
@@ -518,8 +629,9 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                   const rowBg = idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/60'
                   const expanded = expandedIds.has(rec.id)
                   const estadoInfo = tarea ? ESTADO_LABEL[tarea.estado] : null
-                  const selEnCentro = puedeCerrarOps ? rec.ops.filter(o => seleccion.has(o.docto)).length : 0
-                  const todasSel = selEnCentro > 0 && selEnCentro === rec.ops.length
+                  const opsVisibles = visiblesDe(rec)
+                  const selEnCentro = puedeCerrarOps ? opsVisibles.filter(o => seleccion.has(o.docto)).length : 0
+                  const todasSel = selEnCentro > 0 && selEnCentro === opsVisibles.length
 
                   return (
                     <div key={rec.id} className="border-b border-slate-100 last:border-b-0">
@@ -551,7 +663,7 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                               </span>
                               {rec.num_ops > 0 ? (
                                 <span className="text-[10px] font-semibold text-slate-600">
-                                  {rec.num_ops} OPs · {rec.dias_estimados.toFixed(1)} días
+                                  {filtrando ? `${opsVisibles.length} de ${rec.num_ops}` : rec.num_ops} OPs · {rec.dias_estimados.toFixed(1)} días
                                 </span>
                               ) : (
                                 <span className="text-[10px] text-slate-400 italic">sin OPs</span>
@@ -669,11 +781,33 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                               </div>
                             )
                           })()}
+
+                          {/* Etiqueta de datos: valor pendiente del centro al final de la barra (respeta el filtro) */}
+                          {verValores && tarea && (() => {
+                            const valor = opsVisibles.reduce((s, o) => s + (o.valor_pendiente ?? 0), 0)
+                            const pos = valor > 0 ? posicionBarra(tarea.inicio, tarea.fin) : null
+                            if (!pos) return null
+                            // Sin espacio a la derecha: se pone dentro del final de la barra.
+                            const adentro = pos.fin > 85
+                            const unaClase = clasesVer.size === 1 ? [...clasesVer][0] : null
+                            return (
+                              <div
+                                className="absolute top-1/2 -translate-y-1/2 z-[7] px-1.5 py-0.5 rounded-md bg-white/95 border border-slate-200 shadow-sm text-[11px] font-bold tabular-nums whitespace-nowrap"
+                                style={{
+                                  ...(adentro ? { right: `calc(${100 - pos.fin}% + 4px)` } : { left: `calc(${pos.fin}% + 6px)` }),
+                                  color: unaClase ? COLOR_CLASE[unaClase] : '#334155',
+                                }}
+                                title={`Valor pendiente${filtrando ? ' de las OPs filtradas' : ''}: ${PESOS.format(valor)}`}
+                              >
+                                {PESOS_CORTO.format(valor)}
+                              </div>
+                            )
+                          })()}
                         </div>
                       </div>
 
                       {/* Listado de OPs (dropdown) */}
-                      {expanded && rec.ops.length > 0 && (
+                      {expanded && opsVisibles.length > 0 && (
                         <div className="bg-slate-50/80 border-t border-slate-200">
                           <div className="px-4 py-3" style={{ paddingLeft: 24 }}>
                             <div className="overflow-x-auto">
@@ -686,8 +820,8 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                                           type="checkbox"
                                           checked={todasSel}
                                           ref={el => { if (el) el.indeterminate = selEnCentro > 0 && !todasSel }}
-                                          onChange={() => toggleTodasDelCentro(rec)}
-                                          title={todasSel ? 'Quitar todas' : 'Seleccionar todas las OPs de este centro'}
+                                          onChange={() => toggleTodasDelCentro(opsVisibles)}
+                                          title={todasSel ? 'Quitar todas' : `Seleccionar todas las OPs ${filtrando ? 'que se ven en' : 'de'} este centro`}
                                           className="w-4 h-4 accent-emerald-500 cursor-pointer align-middle"
                                         />
                                       </th>
@@ -707,7 +841,7 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {rec.ops.map(op => {
+                                  {opsVisibles.map(op => {
                                     const marcada = puedeCerrarOps && seleccion.has(op.docto)
                                     return (
                                     <tr
@@ -763,6 +897,7 @@ export default function GanttPage({ kiosk = false }: { kiosk?: boolean } = {}) {
                                     )
                                   })}
                                 </tbody>
+                                <FilaTotal ops={opsVisibles} conCasilla={puedeCerrarOps} conValor={verValores} filtrado={filtrando} />
                               </table>
                             </div>
                           </div>
