@@ -130,9 +130,9 @@ export default function Dashboard({ kiosk = false }: { kiosk?: boolean } = {}) {
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <KpiCard
             icon={<Target size={22} className="text-violet-600" />}
-            label="Tasa de Servicio"
+            label="OTIF"
             value={kpis != null ? `${kpis.tasa_servicio}%` : '—'}
-            sub={kpis != null ? `${kpis.mes_atrasadas} atrasadas de ${kpis.mes_total} del mes` : undefined}
+            sub={kpis != null ? `${kpis.mes_atrasadas} no cumplen de ${kpis.mes_total} OPs con PK del mes` : undefined}
             accent="bg-violet-100"
             meta={metaValor('tasa_servicio')}
           />

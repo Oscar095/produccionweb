@@ -2,7 +2,8 @@ from datetime import date
 from typing import List, Literal, Optional
 from pydantic import BaseModel
 
-EstadoOp = Literal["A tiempo", "Completada tarde", "Atrasada", "En plazo", "Completada"]
+# Estados del OTIF por OPK (ver indicadores_service.evaluar_otif)
+EstadoOp = Literal["A tiempo", "Tarde", "Incompleta", "Atrasada", "En plazo", "Anulada", "Sin fecha"]
 
 
 class PeriodoIndicadorOut(BaseModel):
@@ -38,7 +39,7 @@ class MaquinaValorOut(BaseModel):
     clase_b: Optional[int] = None
     desecho: Optional[int] = None
     produccion_total: Optional[int] = None
-    # tasa_servicio
+    # tasa_servicio (OTIF por OPK): OPs evaluadas y las que no cumplen
     total_ops: Optional[int] = None
     ops_atrasadas: Optional[int] = None
     # oee (componentes: valor lleva el OEE%)
@@ -52,14 +53,19 @@ class OpTasaServicioOut(BaseModel):
     item: Optional[str] = None
     referencia: Optional[str] = None      # ext1 (referencia/color)
     marca: Optional[str] = None
-    maquina_id: Optional[int] = None
+    pedidos: Optional[str] = None         # pedido(s) PK asociados
+    clientes: Optional[str] = None
+    maquina_id: Optional[int] = None      # máquina de formación
     maquina_nombre: Optional[str] = None
+    fecha_creada: Optional[date] = None   # Fecha_docto de la OP en Siesa
     fecha_prometida: date
-    fecha_completada: Optional[date] = None  # fecha del último registro de producción
+    fecha_completada: Optional[date] = None  # día en que llegó al 90 %
+    fuente_fecha: Optional[str] = None    # registros | siesa | ultimo_registro | kos
     cantidad: int
-    cant_consumida: int
+    cant_consumida: int                   # entregado en Siesa
     pct_completado: float
     estado: EstadoOp
+    cuenta: bool = True                   # entra en el denominador del OTIF
     dias_atraso: Optional[int] = None     # días de retraso (positivo = retrasado)
 
 

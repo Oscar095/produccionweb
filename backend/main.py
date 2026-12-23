@@ -125,7 +125,7 @@ def startup():
     try:
         from database import SessionLocal
         _METAS_DEFAULT = [
-            ("tasa_servicio",  "Tasa de Servicio",       95.0),
+            ("tasa_servicio",  "OTIF",                   95.0),
             ("disponibilidad", "Disponibilidad Equipos",  90.0),
             ("eficiencia",     "Eficiencia Equipos",      80.0),
             ("calidad",        "Calidad Equipos",         95.0),
@@ -136,6 +136,8 @@ def startup():
                 existing = session.query(MetaKPI).filter(MetaKPI.kpi == kpi).first()
                 if not existing:
                     session.add(MetaKPI(kpi=kpi, label=label, valor=valor))
+                elif kpi == "tasa_servicio" and existing.label == "Tasa de Servicio":
+                    existing.label = label   # la Tasa de Servicio pasó a ser el OTIF por OPK
                 elif existing.valor < 0 or existing.valor > 100:
                     existing.valor = valor
                     session.add(existing)

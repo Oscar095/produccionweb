@@ -301,3 +301,121 @@ export const fetchHeatmap = (
   api
     .get('/api/analitica/heatmap', { params: { ...baseParams(f), kpi, granularidad } })
     .then(r => r.data)
+
+// ── Desglose de una máquina (OEE, Disponibilidad, Eficiencia, Calidad) ──
+
+export type GranularidadDesglose = 'dia' | 'semana' | 'mes'
+
+export interface FilaDesglose {
+  clave: string
+  label: string
+  inicio: string
+  fin: string
+  dias: number
+  horas_operativas: number
+  horas_parada: number
+  disponibilidad: number | null
+  produccion_real: number
+  produccion_teorica: number
+  eficiencia: number | null
+  buena: number
+  clase_b: number
+  desecho: number
+  produccion_total: number
+  calidad: number | null
+  oee: number | null
+}
+
+export interface DesgloseMaquinaData {
+  maquina_id: number
+  maquina_nombre: string | null
+  granularidad: GranularidadDesglose
+  periodo: Periodo
+  filas: FilaDesglose[]
+}
+
+export const fetchDesgloseMaquina = (
+  f: FiltroAnalitica,
+  maquinaId: number,
+  granularidad: GranularidadDesglose,
+): Promise<DesgloseMaquinaData> =>
+  api
+    .get('/api/analitica/desglose-maquina', {
+      params: { ...baseParams({ mes: f.mes, ytd: f.ytd }), maquina_id: maquinaId, granularidad },
+    })
+    .then(r => r.data)
+
+// ── Producción ──────────────────────────────────────────────
+
+export type DimensionProduccion =
+  | 'maquina' | 'operario' | 'lider' | 'turno' | 'ruta' | 'dia' | 'semana' | 'mes'
+export type GrupoProduccion = 'terminado' | 'semiproceso'
+
+export interface FilaProduccion {
+  clave: string
+  etiqueta: string
+  buena: number
+  clase_b: number
+  desecho: number
+  total: number
+  pct_calidad: number | null
+  registros: number
+  turnos: number
+  dias: number
+  maquinas: number
+  prom_turno: number | null
+  pct_participacion: number
+  /** Real / (capacidad × 8 h por turno y máquina atendidos). null sin máquinas con capacidad. */
+  eficiencia: number | null
+  produccion_real: number
+  produccion_teorica: number
+  horas_maquina: number
+}
+
+export interface ProduccionTablaData {
+  periodo: Periodo
+  dimension: DimensionProduccion
+  totales: FilaProduccion
+  filas: FilaProduccion[]
+}
+
+/** Acotan la vista de Producción: grupo de máquinas y lista de máquinas elegidas (vacía = todas). */
+export interface OpcionesProduccion {
+  grupo?: GrupoProduccion
+  maquinas?: number[]
+}
+
+function paramsProduccion(o: OpcionesProduccion): Record<string, string> {
+  return {
+    ...(o.grupo ? { grupo: o.grupo } : {}),
+    ...(o.maquinas && o.maquinas.length > 0 ? { maquinas: o.maquinas.join(',') } : {}),
+  }
+}
+
+export const fetchProduccionTendencia = (
+  f: FiltroAnalitica,
+  o: OpcionesProduccion = {},
+  meses = 12,
+): Promise<{ puntos: FilaProduccion[] }> =>
+  api
+    .get('/api/analitica/produccion/tendencia', {
+      params: { ...baseParams({ ...f, ytd: false }), ...paramsProduccion(o), meses },
+    })
+    .then(r => r.data)
+
+export const fetchProduccionTabla = (
+  f: FiltroAnalitica,
+  dimension: DimensionProduccion,
+  o: OpcionesProduccion = {},
+  desglosar?: { dimension: DimensionProduccion; clave: string },
+): Promise<ProduccionTablaData> =>
+  api
+    .get('/api/analitica/produccion/tabla', {
+      params: {
+        ...baseParams(f),
+        dimension,
+        ...paramsProduccion(o),
+        ...(desglosar ? { filtro_dimension: desglosar.dimension, filtro_clave: desglosar.clave } : {}),
+      },
+    })
+    .then(r => r.data)

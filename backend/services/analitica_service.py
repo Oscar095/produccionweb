@@ -62,8 +62,7 @@ from services.indicadores_service import (
     ESTADO_EN_PROCESO,
     _fin_del_dia,
     _horas_operativas_dia,
-    ops_del_periodo,
-    resolver_maquina_por_op,
+    evaluar_otif,
 )
 
 _MESES_CORTO = [
@@ -126,7 +125,7 @@ class HechosBundle:
 
 @dataclass
 class HechoOp:
-    """Una OP comprometida en el rango — base de la Tasa de Servicio."""
+    """Una OP evaluada del OTIF por OPK. `atrasada` = no cumple (no es OTIF)."""
     docto: int
     maquina_id: int                 # 0 = "Sin asignar"
     fecha_prometida: date
@@ -453,77 +452,31 @@ def build_hechos_ops(
     maquina_ids: Optional[set[int]] = None,
 ) -> list[HechoOp]:
     """
-    OPs comprometidas en [inicio, fin] con su máquina resuelta por ruta
-    (la producción real prevalece), replicando
-    `indicadores_service.compute_tasa_servicio_por_maquina`.
-
-    Atrasada = incompleta vencida  OR  completada tarde (planeacion.op_cierre).
+    OPs evaluadas del OTIF por OPK en [inicio, fin] (producto terminado con pedido
+    PK; ver `indicadores_service.evaluar_otif`), con su máquina de formación.
+    Solo las que entran al denominador: `atrasada` = no cumple (tarde, incompleta
+    o atrasada), de modo que `kpi_tasa_servicio` da el OTIF.
 
     `maquina_ids` acota el resultado a un conjunto de máquinas ya resuelto por el
-    llamador (filtro de máquina o de ruta). Se pasa como conjunto y no como
-    ruta_id porque una OP puede pertenecer a una ruta cuya máquina no registró
-    producción en el período, y aun así debe contar para la Tasa de Servicio.
+    llamador (filtro de máquina o de ruta).
     """
-    from models.planning import OpCierre
-
     inicio_d = inicio.date() if isinstance(inicio, datetime) else inicio
     fin_d = fin.date() if isinstance(fin, datetime) else fin
-    hoy = date.today()
 
-    ops, huerfanos = ops_del_periodo(db, inicio_d, fin_d)
-    if not ops and not huerfanos:
-        return []
-
-    maq_por_op = resolver_maquina_por_op(db, ops, [c.op_docto for c in huerfanos])
-    doctos = [op.docto for op in ops]
-    tarde = {
-        c.op_docto
-        for c in db.query(OpCierre).filter(
-            OpCierre.op_docto.in_(doctos),
-            OpCierre.fecha_prometida >= inicio_d,
-            OpCierre.fecha_prometida <= fin_d,
-            OpCierre.fue_tarde == True,  # noqa: E712
-        ).all()
-    } if doctos else set()
-
-    out: list[HechoOp] = []
-    for op in ops:
-        mid = maq_por_op.get(op.docto, 0) or 0
-        if maquina_ids is not None and mid not in maquina_ids:
-            continue
-
-        fp = op.f851_fecha_terminacion
-        fecha_prom = fp.date() if hasattr(fp, "date") else fp
-        cant = op.cantidad or 0
-        consumida = op.cant_consumida or 0
-        incompleta_vencida = (
-            fecha_prom is not None and fecha_prom < hoy and consumida < cant
+    return [
+        HechoOp(
+            docto=o.docto,
+            maquina_id=o.maquina_id,
+            fecha_prometida=o.fecha_prometida,
+            cantidad=o.cantidad,
+            cant_consumida=o.entregado,
+            atrasada=not o.cumple,
+            item=o.item,
+            marca=o.marca,
         )
-        out.append(HechoOp(
-            docto=op.docto,
-            maquina_id=mid,
-            fecha_prometida=fecha_prom,
-            cantidad=cant,
-            cant_consumida=consumida,
-            atrasada=bool(incompleta_vencida or op.docto in tarde),
-            item=op.item,
-            marca=op.marca,
-        ))
-
-    # Cierres huérfanos: la OP ya no está en SIESA pero KOS conserva su entrega.
-    for c in huerfanos:
-        mid = maq_por_op.get(c.op_docto, 0) or 0
-        if maquina_ids is not None and mid not in maquina_ids:
-            continue
-        out.append(HechoOp(
-            docto=c.op_docto,
-            maquina_id=mid,
-            fecha_prometida=c.fecha_prometida,
-            cantidad=c.cantidad or 0,
-            cant_consumida=c.cant_consumida or 0,
-            atrasada=bool(c.fue_tarde),
-        ))
-    return out
+        for o in evaluar_otif(db, inicio_d, fin_d)
+        if o.cuenta and (maquina_ids is None or o.maquina_id in maquina_ids)
+    ]
 
 
 # ── Buckets temporales ──────────────────────────────────────
@@ -687,10 +640,10 @@ def tiene_base(k: KpiSet, kpi: str) -> bool:
     return False
 
 
-# ── Tasa de Servicio ────────────────────────────────────────
+# ── OTIF por OPK (clave tasa_servicio) ──────────────────────
 
 def kpi_tasa_servicio(ops: Iterable[HechoOp]) -> tuple[float, int, int]:
-    """(valor_pct, total, atrasadas) — misma fórmula que compute_tasa_servicio."""
+    """(otif_pct, evaluadas, no_cumplen) — misma fórmula que compute_tasa_servicio."""
     total = 0
     atrasadas = 0
     for op in ops:

@@ -15,7 +15,7 @@ depende de que ambos resuelvan los límites del mes exactamente igual.
 from __future__ import annotations
 
 from calendar import monthrange
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -28,7 +28,10 @@ from models.production import OpNumero, RegistroProduccion
 from routers.indicadores import _MESES_LARGO, _bounds_mes, _meta_para, _parse_mes
 from schemas.analitica import (
     BucketOut,
+    DesgloseMaquinaOut,
     DescriptivaOut,
+    FilaDesgloseOut,
+    FilaProduccionOut,
     EtapaCascadaOut,
     ExcluidaOut,
     FilaHeatmapOut,
@@ -42,6 +45,8 @@ from schemas.analitica import (
     ParticipacionOut,
     PerdidasOut,
     PeriodoOut,
+    ProduccionTablaOut,
+    ProduccionTendenciaOut,
     PuntoTendenciaOut,
     RankingOut,
     ResumenOut,
@@ -49,6 +54,7 @@ from schemas.analitica import (
     VolumenesOut,
 )
 from services import analitica_service as A
+from services import produccion_service as P
 
 router = APIRouter(prefix="/api/analitica", tags=["analitica"])
 
@@ -56,7 +62,7 @@ KPIS = ["oee", "tasa_servicio", "disponibilidad", "eficiencia", "calidad"]
 
 KPI_LABELS = {
     "oee": "OEE",
-    "tasa_servicio": "Tasa de Servicio",
+    "tasa_servicio": "OTIF",
     "disponibilidad": "Disponibilidad",
     "eficiencia": "Eficiencia",
     "calidad": "Calidad",
@@ -1095,4 +1101,157 @@ def get_heatmap(
         carga_label=carga_label,
         carga_unidad=carga_unidad,
         carga_total=round(carga_total, 1),
+    )
+
+
+# ── /desglose-maquina ───────────────────────────────────────
+
+_DIAS_CORTO = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+_MES_CORTO = ["", "Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
+
+
+@router.get("/desglose-maquina", response_model=DesgloseMaquinaOut)
+def get_desglose_maquina(
+    maquina_id: int = Query(...),
+    mes: Optional[str] = Query(default=None),
+    ytd: bool = Query(default=False),
+    granularidad: str = Query(default="dia", pattern="^(dia|semana|mes)$"),
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+):
+    """
+    Disponibilidad, Eficiencia, Calidad y OEE de UNA máquina por día, semana o
+    mes del período, con sus datos base. Misma tabla de hechos y mismas reglas
+    que el resto de la analítica (suma numeradores y denominadores por bucket).
+    """
+    p = Periodo(mes, ytd)
+    bundle, _ops = _cargar(db, p.inicio, p.fin_acotado, maquina_id, None)
+
+    def _clave(d: date) -> str:
+        if granularidad == "dia":
+            return d.isoformat()
+        return A.clave_semana(d) if granularidad == "semana" else A.clave_mes(d)
+
+    dias_de: dict[str, list[date]] = {}
+    for h in bundle.hechos:
+        if h.maquina_id == maquina_id:
+            dias_de.setdefault(_clave(h.dia), []).append(h.dia)
+    por_bucket = A.kpis_por_bucket(A.celdas(bundle, _clave))
+
+    filas: list[FilaDesgloseOut] = []
+    for clave in sorted(por_bucket):
+        ks = por_bucket[clave]
+        dias = sorted(dias_de.get(clave, [])) or [p.inicio.date()]
+        ini, fin = dias[0], dias[-1]
+        if granularidad == "dia":
+            label = f"{_DIAS_CORTO[ini.weekday()]} {ini.day:02d} {_MES_CORTO[ini.month]}"
+        elif granularidad == "semana":
+            label = f"Sem {ini.isocalendar()[1]} ({ini.day:02d}–{fin.day:02d} {_MES_CORTO[fin.month]})"
+        else:
+            label = f"{_MES_CORTO[ini.month]} {str(ini.year)[2:]}"
+        con_cap = ks.produccion_teorica > 0
+        con_prod = ks.produccion_total > 0
+        con_horas = ks.horas_operativas > 0
+        filas.append(FilaDesgloseOut(
+            clave=clave, label=label, inicio=ini, fin=fin, dias=ks.dias,
+            horas_operativas=round(ks.horas_operativas, 1),
+            horas_parada=round(ks.horas_parada, 1),
+            disponibilidad=ks.disponibilidad if con_horas else None,
+            produccion_real=ks.produccion_real,
+            produccion_teorica=round(ks.produccion_teorica),
+            eficiencia=ks.eficiencia if con_cap else None,
+            buena=ks.buena, clase_b=ks.clase_b, desecho=ks.desecho_und,
+            produccion_total=ks.produccion_total,
+            calidad=ks.calidad if con_prod else None,
+            oee=ks.oee if (con_cap and con_prod and con_horas) else None,
+        ))
+
+    info = bundle.maquinas.get(maquina_id)
+    return DesgloseMaquinaOut(
+        maquina_id=maquina_id,
+        maquina_nombre=info.nombre if info else None,
+        granularidad=granularidad,
+        periodo=p.out(),
+        filas=filas,
+    )
+
+
+# ── /produccion ─────────────────────────────────────────────
+
+_PATRON_DIM = "^(maquina|operario|lider|turno|ruta|dia|semana|mes)$"
+_PATRON_GRUPO = "^(terminado|semiproceso)$"
+_PATRON_IDS = r"^\d+(,\d+)*$"
+
+
+def _ids_produccion(
+    db: Session, maquina_id: Optional[int], ruta_id: Optional[int], maquinas: Optional[str],
+) -> Optional[set[int]]:
+    """Máquinas de los filtros generales, acotadas además a la lista `maquinas` ("3,7,12")."""
+    ids = _ids_permitidas(db, maquina_id, ruta_id)
+    if maquinas:
+        lista = {int(x) for x in maquinas.split(",")}
+        ids = lista if ids is None else ids & lista
+    return ids
+
+
+@router.get("/produccion/tendencia", response_model=ProduccionTendenciaOut)
+def get_produccion_tendencia(
+    mes: Optional[str] = Query(default=None),
+    maquina_id: Optional[int] = Query(default=None),
+    ruta_id: Optional[int] = Query(default=None),
+    maquinas: Optional[str] = Query(default=None, pattern=_PATRON_IDS),
+    grupo: Optional[str] = Query(default=None, pattern=_PATRON_GRUPO),
+    meses: int = Query(default=12, ge=2, le=24),
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+):
+    """Producción por mes (buenas, clase B, desecho) de los `meses` que terminan en el mes elegido."""
+    p = Periodo(mes, ytd=False)
+    fin_d = p.fin_acotado.date()
+    buckets = A.buckets_mes(_primer_dia_menos_meses(fin_d, meses - 1), fin_d)[-meses:]
+    regs, cat = P.cargar(
+        db, datetime.combine(buckets[0].inicio, time.min), p.fin_acotado,
+        _ids_produccion(db, maquina_id, ruta_id, maquinas), grupo,
+    )
+    filas, _tot = P.agrupar(regs, "mes", cat)
+    por_mes = {f["clave"]: f for f in filas}
+    return ProduccionTendenciaOut(puntos=[
+        FilaProduccionOut(**{**por_mes.get(b.clave, {"clave": b.clave}), "etiqueta": b.label})
+        for b in buckets
+    ])
+
+
+@router.get("/produccion/tabla", response_model=ProduccionTablaOut)
+def get_produccion_tabla(
+    mes: Optional[str] = Query(default=None),
+    ytd: bool = Query(default=False),
+    maquina_id: Optional[int] = Query(default=None),
+    ruta_id: Optional[int] = Query(default=None),
+    maquinas: Optional[str] = Query(default=None, pattern=_PATRON_IDS),
+    grupo: Optional[str] = Query(default=None, pattern=_PATRON_GRUPO),
+    dimension: str = Query(default="maquina", pattern=_PATRON_DIM),
+    filtro_dimension: Optional[str] = Query(default=None, pattern=_PATRON_DIM),
+    filtro_clave: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+):
+    """
+    Producción del período agrupada por `dimension` (máquina, operario, líder de
+    turno, turno, ruta, día, semana, mes). Con `filtro_dimension` + `filtro_clave`
+    devuelve el desglose de una fila (p. ej. una máquina por día, o un operario
+    por máquina). `maquinas` ("3,7,12") acota a esas máquinas, para comparar
+    operarios en un grupo de máquinas.
+    """
+    p = Periodo(mes, ytd)
+    regs, cat = P.cargar(
+        db, p.inicio, p.fin_acotado, _ids_produccion(db, maquina_id, ruta_id, maquinas), grupo,
+    )
+    if filtro_dimension and filtro_clave is not None:
+        regs = P.filtrar(regs, filtro_dimension, filtro_clave, cat)
+    filas, totales = P.agrupar(regs, dimension, cat)
+    return ProduccionTablaOut(
+        periodo=p.out(),
+        dimension=dimension,
+        totales=FilaProduccionOut(**totales),
+        filas=[FilaProduccionOut(**f) for f in filas],
     )

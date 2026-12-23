@@ -247,3 +247,72 @@ class HeatmapOut(BaseModel):
     carga_label: str = "Capacidad del período"
     carga_unidad: str = "und"
     carga_total: float = 0.0
+
+
+# ── /desglose-maquina ───────────────────────────────────────
+
+class FilaDesgloseOut(BaseModel):
+    """KPIs de una máquina en un día, semana o mes. None = sin base para ese KPI."""
+    clave: str
+    label: str
+    inicio: date
+    fin: date
+    dias: int
+    horas_operativas: float
+    horas_parada: float
+    disponibilidad: Optional[float] = None
+    produccion_real: int
+    produccion_teorica: float
+    eficiencia: Optional[float] = None
+    buena: int
+    clase_b: int
+    desecho: int
+    produccion_total: int
+    calidad: Optional[float] = None
+    oee: Optional[float] = None
+
+
+class DesgloseMaquinaOut(BaseModel):
+    maquina_id: int
+    maquina_nombre: Optional[str] = None
+    granularidad: Literal["dia", "semana", "mes"]
+    periodo: PeriodoOut
+    filas: List[FilaDesgloseOut]
+
+
+# ── /produccion ─────────────────────────────────────────────
+
+DimensionProduccion = Literal["maquina", "operario", "lider", "turno", "ruta", "dia", "semana", "mes"]
+
+
+class FilaProduccionOut(BaseModel):
+    clave: str
+    etiqueta: str
+    buena: int = 0
+    clase_b: int = 0
+    desecho: int = 0
+    total: int = 0
+    pct_calidad: Optional[float] = None   # buenas / total
+    registros: int = 0
+    turnos: int = 0                       # (día, turno) distintos con producción
+    dias: int = 0
+    maquinas: int = 0
+    prom_turno: Optional[int] = None      # buenas por turno trabajado
+    pct_participacion: float = 0.0        # % de las buenas de la tabla
+    # Eficiencia por turnos atendidos (ver services/produccion_service.py):
+    # real / (capacidad × 8 h por turno y máquina). None sin máquinas con capacidad.
+    eficiencia: Optional[float] = None
+    produccion_real: int = 0
+    produccion_teorica: int = 0
+    horas_maquina: float = 0.0
+
+
+class ProduccionTablaOut(BaseModel):
+    periodo: PeriodoOut
+    dimension: DimensionProduccion
+    totales: FilaProduccionOut
+    filas: List[FilaProduccionOut]
+
+
+class ProduccionTendenciaOut(BaseModel):
+    puntos: List[FilaProduccionOut]       # uno por mes (clave YYYY-MM)

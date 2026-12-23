@@ -1,6 +1,6 @@
 """
 Cálculos centralizados de los indicadores de planta:
-Tasa de Servicio, Disponibilidad, Eficiencia, Calidad y OEE (compuesto = D×R×Q).
+OTIF por OPK (antes Tasa de Servicio), Disponibilidad, Eficiencia, Calidad y OEE (compuesto = D×R×Q).
 
 Cada función recibe (db, inicio, fin, maquina_id=None) y devuelve el valor
 global del período además del desglose por máquina.
@@ -20,6 +20,7 @@ los cálculos de Gantt/planeación (L-V 24h). No se modifica.
 from __future__ import annotations
 
 from calendar import monthrange
+from dataclasses import dataclass
 from datetime import datetime, timedelta, date
 from typing import Optional, List, Tuple
 
@@ -575,44 +576,220 @@ def sync_completaciones(db: Session) -> None:
     db.commit()
 
 
-def ops_del_periodo(db: Session, inicio_d: date, fin_d: date) -> tuple[list, list]:
+# ── OTIF por OPK (antes "Tasa de Servicio") ─────────────────
+#
+# Universo: OPs con renglón de producto terminado (tipo_inv IN1430K) y pedido PK
+# asociado (`pedidos` contiene "PK"), cuya fecha comprometida
+# (f851_fecha_terminacion del renglón PT) cae en el período. Los semiprocesos
+# (IN1410K) y las OPs para inventario (sin PK) no cuentan.
+#
+#   In Full = entregado en Siesa (cant_consumida) >= UMBRAL_OTIF × cantidad
+#   On Time = el día en que llegó a ese 90 % <= fecha comprometida
+#   OTIF    = OPs a tiempo y completas / OPs evaluadas × 100
+#
+# Día en que llegó al 90 %, de la fuente más precisa a la menos:
+#   1. registros de producción en máquinas de producto terminado (formación):
+#      el registro con el que la producción acumulada alcanza el 90 %;
+#   2. fecha_cumplida de Siesa (suele caer 0-1 días después del cruce);
+#   3. último registro de producción en formación (los registros no suman el 90 %);
+#   4. planeacion.op_cierre (libro de KOS: día en que vio la OP al 100 %).
+#
+# Estados — los cuatro primeros entran al denominador, los demás no:
+#   A tiempo   llegó al 90 % a más tardar la fecha comprometida      → cumple
+#   Tarde      llegó al 90 % después de la fecha comprometida        → no cumple
+#   Incompleta cerrada en Siesa con entrega parcial (< 90 %)         → no cumple
+#   Atrasada   abierta, vencida y por debajo del 90 %                → no cumple
+#   En plazo   abierta, sin vencer y por debajo del 90 % (aún no se evalúa)
+#   Anulada    cerrada en Siesa sin ninguna entrega (pedido cancelado o anulada)
+#   Sin fecha  llegó al 90 % pero no hay fecha para saber si fue a tiempo
+
+UMBRAL_OTIF: float = 0.90
+
+OTIF_A_TIEMPO = "A tiempo"
+OTIF_TARDE = "Tarde"
+OTIF_INCOMPLETA = "Incompleta"
+OTIF_ATRASADA = "Atrasada"
+OTIF_EN_PLAZO = "En plazo"
+OTIF_ANULADA = "Anulada"
+OTIF_SIN_FECHA = "Sin fecha"
+OTIF_EVALUADOS = {OTIF_A_TIEMPO, OTIF_TARDE, OTIF_INCOMPLETA, OTIF_ATRASADA}
+
+
+@dataclass
+class OpOtif:
+    docto: int
+    fecha_prometida: date
+    cantidad: int
+    entregado: int
+    abierta: bool
+    estado: str = OTIF_EN_PLAZO
+    fecha_creada: Optional[date] = None          # Fecha_docto de la OP en Siesa
+    fecha_cumplimiento: Optional[date] = None    # día en que llegó al 90 %
+    fuente_fecha: Optional[str] = None           # registros | siesa | ultimo_registro | kos
+    dias_atraso: Optional[int] = None
+    maquina_id: int = 0                          # 0 = sin máquina de formación
+    item: Optional[str] = None
+    marca: Optional[str] = None
+    referencia: Optional[str] = None
+    pedidos: Optional[str] = None
+    clientes: Optional[str] = None
+
+    @property
+    def cuenta(self) -> bool:
+        """Entra en el denominador del OTIF."""
+        return self.estado in OTIF_EVALUADOS
+
+    @property
+    def cumple(self) -> bool:
+        return self.estado == OTIF_A_TIEMPO
+
+    @property
+    def pct(self) -> float:
+        return round(min(self.entregado / self.cantidad * 100, 100.0), 1) if self.cantidad else 0.0
+
+
+def _como_fecha(v) -> Optional[date]:
+    if v is None:
+        return None
+    return v.date() if isinstance(v, datetime) else v
+
+
+def _registros_formacion(db: Session, doctos: list[int]) -> dict[int, list[tuple[datetime, int, int]]]:
+    """docto -> [(fecha, produccion, maquina)] en máquinas de producto terminado, por fecha."""
+    from models.production import CentroCostos
+
+    out: dict[int, list[tuple[datetime, int, int]]] = {}
+    for i in range(0, len(doctos), 1000):
+        rows = (
+            db.query(
+                RegistroProduccion.numero_op,
+                RegistroProduccion.fecha,
+                RegistroProduccion.produccion,
+                RegistroProduccion.maquina,
+            )
+            .join(Maquina, Maquina.Id == RegistroProduccion.maquina)
+            .join(CentroCostos, CentroCostos.Id == Maquina.centro_costos_id)
+            .filter(
+                RegistroProduccion.numero_op.in_(doctos[i:i + 1000]),
+                cast(CentroCostos.tipo_inv, String(50)).like("%1430%"),
+            )
+            .order_by(RegistroProduccion.numero_op, RegistroProduccion.fecha)
+            .all()
+        )
+        for num_op, fecha, prod, maq in rows:
+            if fecha is not None:
+                out.setdefault(num_op, []).append((fecha, int(prod or 0), maq))
+    return out
+
+
+def evaluar_otif(
+    db: Session, inicio_d: date, fin_d: date, hoy: Optional[date] = None
+) -> list[OpOtif]:
     """
-    Universo de OPs comprometidas en [inicio_d, fin_d], en dos partes:
-    `(vivas, cierres_huerfanos)`.
+    Evalúa el OTIF de cada OP con pedido PK y producto terminado comprometida en
+    [inicio_d, fin_d]. Fuente única del KPI, del desglose por semana y máquina,
+    del listado de OPs y de la analítica.
 
-    SIESA purga de `dbo.op_numeros` las OPs viejas: a día de hoy sólo quedan las
-    de los últimos meses. `planeacion.op_cierre` es el libro que KOS lleva
-    precisamente para que esas entregas no se evaporen, y conserva su fecha
-    comprometida, su cantidad y si llegaron tarde.
-
-    Contar el numerador desde el libro y el denominador sólo desde las OPs vivas
-    es lo que hacía que meses ya purgados publicaran 100% de Tasa de Servicio
-    teniendo decenas de entregas tarde — y que un mes a medio purgar diera un
-    porcentaje negativo. El universo correcto es la unión de ambas fuentes.
+    La máquina de cada OP es una de formación: la de su ruta, y si hay
+    producción registrada, la máquina de formación que más produjo. Las de
+    semiproceso (impresión, troquelado) no se tienen en cuenta.
     """
     from models.planning import OpCierre
 
-    vivas = (
+    hoy = hoy or date.today()
+    filas = (
         db.query(OpNumero)
         .filter(
-            OpNumero.tipo_inv.like('%1430K.ex%'),
+            OpNumero.tipo_inv.like("%1430K.ex%"),
+            OpNumero.pedidos.like("%PK%"),
             OpNumero.f851_fecha_terminacion >= inicio_d,
-            OpNumero.f851_fecha_terminacion <= fin_d,
+            OpNumero.f851_fecha_terminacion <= datetime(fin_d.year, fin_d.month, fin_d.day, 23, 59, 59),
         )
+        .order_by(OpNumero.docto, OpNumero.Id)
         .all()
     )
-    doctos_vivos = {op.docto for op in vivas}
+    por_op: dict[int, list] = {}
+    for f in filas:
+        por_op.setdefault(f.docto, []).append(f)
+    if not por_op:
+        return []
 
-    cierres = (
-        db.query(OpCierre)
-        .filter(
-            OpCierre.fecha_prometida >= inicio_d,
-            OpCierre.fecha_prometida <= fin_d,
+    doctos = list(por_op)
+    registros = _registros_formacion(db, doctos)
+    cierres_kos = {
+        d: f
+        for d, f in db.query(OpCierre.op_docto, OpCierre.fecha_completada)
+        .filter(OpCierre.op_docto.in_(doctos)).all()
+    }
+    ruta_map = _maquina_id_por_ruta(db)
+
+    out: list[OpOtif] = []
+    for docto, rs in por_op.items():
+        cantidad = sum(r.cantidad or 0 for r in rs)
+        if cantidad <= 0:
+            continue
+        base = rs[0]
+        op = OpOtif(
+            docto=docto,
+            fecha_prometida=max(_como_fecha(r.f851_fecha_terminacion) for r in rs),
+            cantidad=cantidad,
+            entregado=sum(r.cant_consumida or 0 for r in rs),
+            abierta=any(r.estados == 1 for r in rs),
+            item=base.item,
+            marca=base.marca,
+            referencia=base.ext1,
+            pedidos=base.pedidos,
+            clientes=base.clientes,
+            fecha_creada=_como_fecha(base.created_at),
         )
-        .all()
-    )
-    huerfanos = [c for c in cierres if c.op_docto not in doctos_vivos]
-    return vivas, huerfanos
+
+        # Máquina: ruta de formación como base; prevalece la que más produjo.
+        hit = ruta_map.get((base.ruta_op or "").strip())
+        if hit:
+            op.maquina_id = hit[0]
+        regs = registros.get(docto, [])
+        if regs:
+            por_maq: dict[int, int] = {}
+            for _f, p, m in regs:
+                por_maq[m] = por_maq.get(m, 0) + p
+            op.maquina_id = max(por_maq.items(), key=lambda kv: kv[1])[0]
+
+        meta = UMBRAL_OTIF * cantidad
+        if op.entregado >= meta:
+            acum = 0
+            for f, p, _m in regs:
+                acum += p
+                if acum >= meta:
+                    op.fecha_cumplimiento, op.fuente_fecha = f.date(), "registros"
+                    break
+            if op.fecha_cumplimiento is None:
+                fc = max((_como_fecha(r.fecha_cumplida) for r in rs if r.fecha_cumplida), default=None)
+                if fc:
+                    op.fecha_cumplimiento, op.fuente_fecha = fc, "siesa"
+                elif regs:
+                    op.fecha_cumplimiento, op.fuente_fecha = regs[-1][0].date(), "ultimo_registro"
+                elif docto in cierres_kos:
+                    op.fecha_cumplimiento, op.fuente_fecha = cierres_kos[docto], "kos"
+
+            if op.fecha_cumplimiento is not None:
+                tarde = op.fecha_cumplimiento > op.fecha_prometida
+                op.estado = OTIF_TARDE if tarde else OTIF_A_TIEMPO
+                if tarde:
+                    op.dias_atraso = (op.fecha_cumplimiento - op.fecha_prometida).days
+            else:
+                # Ya está completa y aún no vence: a tiempo, se sepa o no el día exacto.
+                op.estado = OTIF_A_TIEMPO if op.fecha_prometida >= hoy else OTIF_SIN_FECHA
+        elif not op.abierta:
+            op.estado = OTIF_ANULADA if op.entregado <= 0 else OTIF_INCOMPLETA
+        elif op.fecha_prometida < hoy:
+            op.estado = OTIF_ATRASADA
+            op.dias_atraso = (hoy - op.fecha_prometida).days
+        else:
+            op.estado = OTIF_EN_PLAZO
+        out.append(op)
+
+    out.sort(key=lambda o: (o.fecha_prometida, o.docto))
+    return out
 
 
 def compute_tasa_servicio(
@@ -623,77 +800,48 @@ def compute_tasa_servicio(
     maquina_ids=None,
 ) -> Tuple[float, int, int]:
     """
-    Tasa de Servicio = (1 - atrasadas / total) × 100.
+    OTIF por OPK del período (ver `evaluar_otif`). Devuelve
+    (otif_pct, ops_evaluadas, ops_que_no_cumplen). Sin OPs evaluadas devuelve 100.
 
-    Total     = OPs vivas comprometidas en el período ∪ cierres registrados por
-                KOS cuya OP ya no existe en SIESA (ver `ops_del_periodo`).
-    Atrasadas = incompletas vencidas + completadas tarde (planeacion.op_cierre).
-
-    Con filtro de máquina la atribución se hace con `resolver_maquina_por_op` —
-    la MISMA que usa `compute_tasa_servicio_por_maquina`, para que el KPI no
-    cambie según por dónde se entre. (Antes el filtro por máquina se hacía con un
-    JOIN contra `asignaciones`, que atribuía distinto y además duplicaba las OPs
-    con más de una asignación.)
+    Con filtro de máquina se usa la misma atribución que el desglose por máquina,
+    para que el KPI no cambie según por dónde se entre.
     """
-    from models.planning import OpCierre
-    hoy = datetime.now().date()
     inicio_d = inicio.date() if isinstance(inicio, datetime) else inicio
     fin_d = fin.date() if isinstance(fin, datetime) else fin
+    return resumir_otif(evaluar_otif(db, inicio_d, fin_d), maquina_id, maquina_ids)
 
-    vivas, huerfanos = ops_del_periodo(db, inicio_d, fin_d)
-    if not vivas and not huerfanos:
-        return 100.0, 0, 0
 
-    filtrado = maquina_id is not None or maquina_ids is not None
-    permitidas = (
-        ({maquina_id} if maquina_id is not None else set(maquina_ids or []))
-        if filtrado else None
+def resumir_otif(
+    ops: list[OpOtif],
+    maquina_id: Optional[int] = None,
+    maquina_ids=None,
+    desde: Optional[date] = None,
+    hasta: Optional[date] = None,
+) -> Tuple[float, int, int]:
+    """
+    (otif_pct, evaluadas, no_cumplen) de una lista ya evaluada, opcionalmente
+    acotada a una máquina / conjunto de máquinas y a un rango de fecha
+    comprometida. Permite evaluar el mes una sola vez y sacar de ahí las semanas.
+    """
+    permitidas = {maquina_id} if maquina_id is not None else (
+        set(maquina_ids) if maquina_ids is not None else None
     )
-    maq_por_op = (
-        resolver_maquina_por_op(db, vivas, [c.op_docto for c in huerfanos])
-        if filtrado else {}
-    )
-
-    doctos = [op.docto for op in vivas]
-    tarde_doctos = {
-        c.op_docto
-        for c in db.query(OpCierre).filter(
-            OpCierre.op_docto.in_(doctos),
-            OpCierre.fecha_prometida >= inicio_d,
-            OpCierre.fecha_prometida <= fin_d,
-            OpCierre.fue_tarde == True,  # noqa: E712
-        ).all()
-    } if doctos else set()
-
-    total = 0
-    atrasadas = 0
-
-    for op in vivas:
-        if permitidas is not None and (maq_por_op.get(op.docto, 0) or 0) not in permitidas:
+    total = no_cumplen = 0
+    for o in ops:
+        if not o.cuenta:
+            continue
+        if permitidas is not None and o.maquina_id not in permitidas:
+            continue
+        if (desde and o.fecha_prometida < desde) or (hasta and o.fecha_prometida > hasta):
             continue
         total += 1
-        fp = op.f851_fecha_terminacion
-        fecha_prom = fp.date() if hasattr(fp, "date") else fp
-        incompleta_vencida = (
-            fecha_prom is not None
-            and fecha_prom < hoy
-            and (op.cant_consumida or 0) < (op.cantidad or 0)
-        )
-        if incompleta_vencida or op.docto in tarde_doctos:
-            atrasadas += 1
-
-    for c in huerfanos:
-        if permitidas is not None and (maq_por_op.get(c.op_docto, 0) or 0) not in permitidas:
-            continue
-        total += 1
-        if c.fue_tarde:
-            atrasadas += 1
-
-    tasa = round((1 - atrasadas / total) * 100, 1) if total > 0 else 100.0
-    return tasa, total, atrasadas
+        if not o.cumple:
+            no_cumplen += 1
+    valor = round((total - no_cumplen) / total * 100, 1) if total else 100.0
+    return valor, total, no_cumplen
 
 
-# ── Resolución de máquina por OP (ruta como base, producción real prevalece) ──
+# ── Máquina de la ruta ──────────────────────────────────────
 
 def _maquina_id_por_ruta(db: Session) -> dict[str, tuple[int, str]]:
     """
@@ -724,119 +872,35 @@ def _maquina_id_por_ruta(db: Session) -> dict[str, tuple[int, str]]:
     return out
 
 
-def resolver_maquina_por_op(
-    db: Session, ops: list, doctos_extra: Optional[list[int]] = None
-) -> dict[int, int]:
-    """
-    op_docto -> maquina_id.
-    Base: máquina de la ruta del OP
-    (OpNumero.ruta_op -> RutaSiesa.nombre_ruta -> Maquina.rutas_siesa_id).
-    La máquina con mayor producción real registrada prevalece sobre la base de ruta.
-
-    `doctos_extra` son OPs que ya no existen en dbo.op_numeros (SIESA las purga)
-    pero de las que KOS conserva el cierre. Sin fila de OP no hay ruta, así que
-    se resuelven sólo por producción registrada.
-    """
-    ruta_map = _maquina_id_por_ruta(db)
-
-    res: dict[int, int] = {}
-    for op in ops:
-        hit = ruta_map.get((op.ruta_op or "").strip())
-        if hit:
-            res[op.docto] = hit[0]
-
-    doctos = [op.docto for op in ops] + list(doctos_extra or [])
-    if doctos:
-        prod_rows = (
-            db.query(
-                RegistroProduccion.numero_op,
-                RegistroProduccion.maquina,
-                func.sum(RegistroProduccion.produccion).label("total_prod"),
-            )
-            .filter(RegistroProduccion.numero_op.in_(doctos))
-            .group_by(RegistroProduccion.numero_op, RegistroProduccion.maquina)
-            .all()
-        )
-        best: dict[int, tuple[int, int]] = {}   # op_docto -> (maquina_id, max_prod)
-        for num_op, maq_id, total_prod in prod_rows:
-            tp = int(total_prod or 0)
-            if num_op not in best or tp > best[num_op][1]:
-                best[num_op] = (maq_id, tp)
-        for num_op, (maq_id, _) in best.items():
-            res[num_op] = maq_id
-
-    return res
-
-
-# ── Tasa de Servicio por máquina (resuelta por ruta, sin N+1) ──
+# ── OTIF por máquina ────────────────────────────────────────
 
 def compute_tasa_servicio_por_maquina(
     db: Session,
     inicio: datetime,
     fin: datetime,
+    ops: Optional[list[OpOtif]] = None,
 ) -> list[dict]:
     """
-    Devuelve lista [{maquina_id, total, atrasadas}] agrupada por máquina,
-    resolviendo la máquina de cada OP por su ruta (la producción real prevalece).
-    Las OPs sin máquina resoluble se agrupan en maquina_id = 0 ("Sin asignar").
-    Cada OP cuenta para exactamente una máquina, así que la suma por máquina
-    cuadra con el total mensual.
-    Atrasadas = incompletas vencidas + completadas tarde (planeacion.op_cierre).
-
-    El universo incluye los cierres huérfanos (OPs purgadas de SIESA) — ver
-    `ops_del_periodo`.
+    [{maquina_id, total, atrasadas}] con las OPs evaluadas de OTIF agrupadas por
+    su máquina de formación (`maquina_id` 0 = "Sin asignar"). Cada OP cuenta para
+    una sola máquina, así que la suma por máquina cuadra con el total del mes.
+    `atrasadas` = OPs evaluadas que no cumplen (tarde, incompletas o atrasadas).
+    `ops` = lista ya evaluada del mismo período, para no volver a consultar.
     """
-    from models.planning import OpCierre
+    if ops is None:
+        inicio_d = inicio.date() if isinstance(inicio, datetime) else inicio
+        fin_d = fin.date() if isinstance(fin, datetime) else fin
+        ops = evaluar_otif(db, inicio_d, fin_d)
 
-    hoy = datetime.now().date()
-    inicio_d = inicio.date() if isinstance(inicio, datetime) else inicio
-    fin_d = fin.date() if isinstance(fin, datetime) else fin
-
-    ops, huerfanos = ops_del_periodo(db, inicio_d, fin_d)
-    if not ops and not huerfanos:
-        return []
-
-    maq_por_op = resolver_maquina_por_op(db, ops, [c.op_docto for c in huerfanos])
-
-    doctos = [op.docto for op in ops]
-    tarde_doctos = {
-        c.op_docto
-        for c in db.query(OpCierre).filter(
-            OpCierre.op_docto.in_(doctos),
-            OpCierre.fecha_prometida >= inicio_d,
-            OpCierre.fecha_prometida <= fin_d,
-            OpCierre.fue_tarde == True,  # noqa: E712
-        ).all()
-    } if doctos else set()
-
-    agg: dict[int, dict] = {}   # maquina_id (0 = sin asignar) -> {total, atrasadas}
-    for op in ops:
-        mid = maq_por_op.get(op.docto, 0) or 0
-        bucket = agg.setdefault(mid, {"total": 0, "atrasadas": 0})
-        bucket["total"] += 1
-
-        fp = op.f851_fecha_terminacion
-        fecha_prom = fp.date() if hasattr(fp, "date") else fp
-        incompleta_vencida = (
-            fecha_prom is not None
-            and fecha_prom < hoy
-            and (op.cant_consumida or 0) < (op.cantidad or 0)
-        )
-        if incompleta_vencida or op.docto in tarde_doctos:
-            bucket["atrasadas"] += 1
-
-    for c in huerfanos:
-        mid = maq_por_op.get(c.op_docto, 0) or 0
-        bucket = agg.setdefault(mid, {"total": 0, "atrasadas": 0})
-        bucket["total"] += 1
-        if c.fue_tarde:
-            bucket["atrasadas"] += 1
-
-    return [
-        {"maquina_id": mid, "total": v["total"], "atrasadas": v["atrasadas"]}
-        for mid, v in agg.items()
-        if v["total"] > 0
-    ]
+    agg: dict[int, dict] = {}
+    for o in ops:
+        if not o.cuenta:
+            continue
+        b = agg.setdefault(o.maquina_id, {"total": 0, "atrasadas": 0})
+        b["total"] += 1
+        if not o.cumple:
+            b["atrasadas"] += 1
+    return [{"maquina_id": mid, **v} for mid, v in agg.items()]
 
 
 # ── Iteración por semana del mes ────────────────────────────

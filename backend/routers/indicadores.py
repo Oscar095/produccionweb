@@ -2,7 +2,9 @@
 Router unificado para los 4 indicadores de planta:
 GET /api/indicadores/{kpi}?mes=YYYY-MM&maquina_id=<int|opcional>
 
-kpi ∈ tasa-servicio | disponibilidad | eficiencia | calidad
+kpi ∈ tasa-servicio | disponibilidad | eficiencia | calidad | oee
+(tasa_servicio es el OTIF por OPK; se conserva la clave por compatibilidad con
+metas, enlaces y el frontend)
 
 Devuelve para el mes solicitado:
   - valor_periodo: KPI agregado del mes (filtrado por máquina si se indica)
@@ -28,8 +30,7 @@ from schemas.indicadores import (
 )
 from services.indicadores_service import (
     compute_tasa_servicio, compute_tasa_servicio_por_maquina,
-    ops_del_periodo, resolver_maquina_por_op,
-    sync_completaciones,
+    evaluar_otif, resumir_otif, sync_completaciones,
     compute_disponibilidad, compute_eficiencia, compute_calidad, compute_oee,
     iter_semanas_mes,
 )
@@ -142,6 +143,7 @@ def _compute_por_maquina(
     inicio: datetime,
     fin: datetime,
     maquina_ids=None,
+    ops_otif=None,
 ) -> list[MaquinaValorOut]:
     """
     Calcula el KPI por cada máquina y devuelve MaquinaValorOut con campos
@@ -212,7 +214,7 @@ def _compute_por_maquina(
 
         # La máquina de cada OP se resuelve por ruta (la fila maquina_id=0 ya
         # viene incluida como "Sin asignar" desde el service).
-        rows = compute_tasa_servicio_por_maquina(db, inicio, fin)
+        rows = compute_tasa_servicio_por_maquina(db, inicio, fin, ops_otif)
         if maquina_ids is not None:
             rows = [r for r in rows if r["maquina_id"] in maquina_ids]
         real_ids = [r["maquina_id"] for r in rows if r["maquina_id"] != 0]
@@ -253,134 +255,65 @@ def _sem_estado(sem_ini: datetime, sem_fin: datetime) -> str:
 @router.get("/tasa_servicio/ops", response_model=list[OpTasaServicioOut])
 def get_ops_tasa_servicio(
     mes: Optional[str] = Query(default=None, description="Mes YYYY-MM. Default: mes actual."),
+    ytd: bool = Query(default=False, description="Desde el 1 de enero del año del mes hasta hoy."),
+    maquina_id: Optional[int] = Query(default=None),
+    ruta_id: Optional[int] = Query(default=None),
     db: Session = Depends(get_db),
     _=Depends(get_current_user),
 ):
     """
-    Lista todas las OPs del mes con su estado de cumplimiento.
-    Primero sincroniza completaciones recientes en planeacion.op_cierre.
+    OPs con pedido PK y producto terminado comprometidas en el mes, con su estado
+    de OTIF (ver `indicadores_service.evaluar_otif`). Incluye las que no entran al
+    indicador (En plazo, Anulada, Sin fecha) con `cuenta = False`.
+    Primero actualiza el libro planeacion.op_cierre (una de las fuentes de fecha).
     """
-    from models.production import OpNumero, Maquina, RegistroProduccion
-    from models.planning import OpCierre
-    from sqlalchemy import func
+    from models.production import Maquina
 
     sync_completaciones(db)
 
     year, month = _parse_mes(mes)
-    inicio, fin = _bounds_mes(year, month, acotar_a_hoy=False)
-    inicio_d = inicio.date()
-    fin_d = fin.date()
-    hoy_d = date.today()
-
-    ops, huerfanos = ops_del_periodo(db, inicio_d, fin_d)
-    ops.sort(key=lambda o: o.f851_fecha_terminacion or date.min)
-    if not ops and not huerfanos:
+    if ytd:   # mismo rango que el KPI acumulado
+        inicio = datetime(year, 1, 1)
+        fin = min(datetime(year, 12, 31, 23, 59, 59), datetime.now())
+    else:
+        inicio, fin = _bounds_mes(year, month, acotar_a_hoy=False)
+    ops = evaluar_otif(db, inicio.date(), fin.date())
+    if maquina_id is not None:
+        ops = [o for o in ops if o.maquina_id == maquina_id]
+    elif ruta_id is not None:
+        de_ruta = _maquina_ids_de_ruta(db, ruta_id) or set()
+        ops = [o for o in ops if o.maquina_id in de_ruta]
+    if not ops:
         return []
 
-    doctos = [op.docto for op in ops]
-
-    # Cierres registrados (para estado histórico de completadas)
-    cierres = {
-        c.op_docto: c
-        for c in db.query(OpCierre).filter(OpCierre.op_docto.in_(doctos)).all()
-    } if doctos else {}
-
-    # ── Última fecha de registro de producción por OP (para fecha_completada) ──
-    prod_rows = (
-        db.query(
-            RegistroProduccion.numero_op,
-            func.max(RegistroProduccion.fecha).label("ultima_fecha"),
+    ids = {o.maquina_id for o in ops if o.maquina_id}
+    nombres = (
+        {m.Id: m.nombre for m in db.query(Maquina).filter(Maquina.Id.in_(ids)).all()}
+        if ids else {}
+    )
+    return [
+        OpTasaServicioOut(
+            op_docto=o.docto,
+            item=o.item,
+            referencia=o.referencia,
+            marca=o.marca,
+            pedidos=o.pedidos,
+            clientes=o.clientes,
+            maquina_id=o.maquina_id or None,
+            maquina_nombre=nombres.get(o.maquina_id),
+            fecha_creada=o.fecha_creada,
+            fecha_prometida=o.fecha_prometida,
+            fecha_completada=o.fecha_cumplimiento,
+            fuente_fecha=o.fuente_fecha,
+            cantidad=o.cantidad,
+            cant_consumida=o.entregado,
+            pct_completado=o.pct,
+            estado=o.estado,
+            cuenta=o.cuenta,
+            dias_atraso=o.dias_atraso,
         )
-        .filter(RegistroProduccion.numero_op.in_(doctos))
-        .group_by(RegistroProduccion.numero_op)
-        .all()
-    )
-    op_ultima_fecha: dict[int, date] = {}          # op_docto -> última fecha registro
-    for num_op, ultima_f in prod_rows:
-        if ultima_f is not None:
-            op_ultima_fecha[num_op] = ultima_f.date() if hasattr(ultima_f, 'date') else ultima_f
-
-    # ── Máquina por OP: ruta como base, la producción real prevalece ──
-    maq_por_op = resolver_maquina_por_op(db, ops, [c.op_docto for c in huerfanos])
-    all_maq_ids = set(maq_por_op.values())
-    maquinas: dict[int, Maquina] = (
-        {m.Id: m for m in db.query(Maquina).filter(Maquina.Id.in_(all_maq_ids)).all()}
-        if all_maq_ids else {}
-    )
-
-    result: list[OpTasaServicioOut] = []
-    for op in ops:
-        fp = op.f851_fecha_terminacion
-        fecha_prom: date = fp.date() if hasattr(fp, 'date') else fp
-        cant = op.cantidad or 0
-        consumida = op.cant_consumida or 0
-        pct = round(min(consumida / cant * 100, 100), 1) if cant else 0.0
-
-        # Máquina: ruta (base) con prevalencia de producción real
-        maq_id = maq_por_op.get(op.docto)
-        maq = maquinas.get(maq_id) if maq_id else None
-
-        # Estado y fecha de completación
-        cierre = cierres.get(op.docto)
-        ultima_f_prod = op_ultima_fecha.get(op.docto)
-
-        if cierre:
-            estado: str = "Completada tarde" if cierre.fue_tarde else "A tiempo"
-            dias_atraso = (cierre.fecha_completada - fecha_prom).days if cierre.fue_tarde else None
-            fecha_completada = cierre.fecha_completada
-        elif consumida >= cant and cant > 0:
-            estado = "Completada"
-            dias_atraso = None
-            fecha_completada = ultima_f_prod
-        elif fecha_prom < hoy_d:
-            estado = "Atrasada"
-            dias_atraso = (hoy_d - fecha_prom).days
-            fecha_completada = None
-        else:
-            estado = "En plazo"
-            dias_atraso = None
-            fecha_completada = None
-
-        result.append(OpTasaServicioOut(
-            op_docto=op.docto,
-            item=op.item,
-            referencia=op.ext1,
-            marca=op.marca,
-            maquina_id=maq_id,
-            maquina_nombre=maq.nombre if maq else None,
-            fecha_prometida=fecha_prom,
-            fecha_completada=fecha_completada,
-            cantidad=cant,
-            cant_consumida=consumida,
-            pct_completado=pct,
-            estado=estado,
-            dias_atraso=dias_atraso,
-        ))
-
-    # OPs purgadas de SIESA de las que KOS conserva el cierre. Sin esto la tabla
-    # aparecería vacía en meses ya purgados aunque el KPI cuente sus atrasos.
-    for c in sorted(huerfanos, key=lambda x: x.fecha_prometida):
-        maq_id = maq_por_op.get(c.op_docto)
-        maq = maquinas.get(maq_id) if maq_id else None
-        cant = c.cantidad or 0
-        consumida = c.cant_consumida or 0
-        result.append(OpTasaServicioOut(
-            op_docto=c.op_docto,
-            item=None,
-            referencia=None,
-            marca=None,
-            maquina_id=maq_id,
-            maquina_nombre=maq.nombre if maq else None,
-            fecha_prometida=c.fecha_prometida,
-            fecha_completada=c.fecha_completada,
-            cantidad=cant,
-            cant_consumida=consumida,
-            pct_completado=round(min(consumida / cant * 100, 100), 1) if cant else 0.0,
-            estado="Completada tarde" if c.fue_tarde else "A tiempo",
-            dias_atraso=(c.fecha_completada - c.fecha_prometida).days if c.fue_tarde else None,
-        ))
-
-    return result
+        for o in ops
+    ]
 
 
 @router.get("/{kpi}", response_model=IndicadorOut)
@@ -410,6 +343,22 @@ def get_indicador(
     if ytd:
         inicio = datetime(year, 1, 1, 0, 0, 0)
         fin = min(datetime(year, 12, 31, 23, 59, 59), hoy)
+    elif kpi_norm == "tasa_servicio":
+        # el OTIF usa el mes completo (cuenta OPs por fecha comprometida); los demás acotan a hoy
+        inicio, fin = _bounds_mes(year, month, acotar_a_hoy=False)
+    else:
+        inicio, fin = _bounds_mes(year, month, acotar_a_hoy=True)
+
+    # OTIF: se evalúa el período una sola vez y de esa lista salen las semanas
+    # (o meses), el valor del período y el desglose por máquina.
+    ops_otif = evaluar_otif(db, inicio.date(), fin.date()) if kpi_norm == "tasa_servicio" else None
+
+    def _valor(ini: datetime, fin_: datetime) -> float:
+        if ops_otif is not None:
+            return resumir_otif(ops_otif, maquina_id, maquina_ids, ini.date(), fin_.date())[0]
+        return _compute_one(kpi_norm, db, ini, fin_, maquina_id, maquina_ids)
+
+    if ytd:
         mes_label = f"Acumulado {year}"
         for m in range(1, 13):
             m_ini = datetime(year, m, 1, 0, 0, 0)
@@ -420,24 +369,19 @@ def get_indicador(
                 semana_label=_MESES_CORTO[m],
                 inicio=m_ini.date(),
                 fin=m_fin.date(),
-                valor=_compute_one(kpi_norm, db, m_ini, m_fin, maquina_id, maquina_ids),
+                valor=_valor(m_ini, m_fin),
             ))
     else:
-        # tasa_servicio usa el mes completo; los demás acotan a hoy
-        if kpi_norm == "tasa_servicio":
-            inicio, fin = _bounds_mes(year, month, acotar_a_hoy=False)
-        else:
-            inicio, fin = _bounds_mes(year, month, acotar_a_hoy=True)
         mes_label = f"{_MESES_LARGO[month]} {year}"
         for sem_ini, sem_fin, label in iter_semanas_mes(year, month):
             estado = _sem_estado(sem_ini, sem_fin)
             if kpi_norm == "tasa_servicio":
-                valor = _compute_one(kpi_norm, db, sem_ini, sem_fin, maquina_id, maquina_ids)
+                valor = _valor(sem_ini, sem_fin)
             else:
                 sem_fin_efectivo = min(sem_fin, hoy)
                 if sem_fin_efectivo < sem_ini:
                     continue
-                valor = _compute_one(kpi_norm, db, sem_ini, sem_fin_efectivo, maquina_id, maquina_ids)
+                valor = _valor(sem_ini, sem_fin_efectivo)
             por_semana.append(SemanaValorOut(
                 semana_label=label,
                 inicio=sem_ini.date(),
@@ -446,11 +390,11 @@ def get_indicador(
                 estado=estado,
             ))
 
-    valor_periodo = _compute_one(kpi_norm, db, inicio, fin, maquina_id, maquina_ids)
+    valor_periodo = _valor(inicio, fin)
 
     # Por máquina: no se filtra por maquina_id (para poder comparar todas), pero
     # sí por ruta — si el usuario acotó a una ruta, el listado debe acotarse igual.
-    por_maquina = _compute_por_maquina(kpi_norm, db, inicio, fin, maquina_ids)
+    por_maquina = _compute_por_maquina(kpi_norm, db, inicio, fin, maquina_ids, ops_otif)
 
     return IndicadorOut(
         kpi=kpi_norm,
