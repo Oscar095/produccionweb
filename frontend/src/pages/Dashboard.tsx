@@ -1,21 +1,49 @@
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getKPIs, getEquipmentAvailability, getEquipmentEfficiency, getEquipmentQuality, getEquipmentOEE } from '../api/production'
 import { getTicketsActivos } from '../api/maintenance'
 import { getMetas } from '../api/config'
 import {
-  AlertTriangle, LayoutDashboard, Gauge, Factory, Zap, Target, ShieldCheck, Layers, Clock,
+  AlertTriangle, LayoutDashboard, Gauge, Factory, Zap, Target, ShieldCheck, Layers, Clock, ChevronRight,
 } from 'lucide-react'
+import TicketDetalle from '../components/mantenimiento/TicketDetalle'
+import ResumenTicket from '../components/mantenimiento/ResumenTicket'
+import { claseAsunto, fmtDuracion, nombrePropio, type Ticket } from '../components/mantenimiento/comun'
 
-// Tiempo transcurrido de una parada desde su fecha de inicio.
-function fmtTiempoParada(fecha: string): string {
-  const ms = Date.now() - new Date(fecha).getTime()
-  if (isNaN(ms) || ms < 0) return '—'
-  const horas = ms / 3_600_000
-  if (horas < 1) return `${Math.round(ms / 60_000)} min`
-  if (horas < 24) return `${horas.toFixed(1)} h`
-  const dias = Math.floor(horas / 24)
-  const rem = Math.round(horas % 24)
-  return `${dias}d ${rem}h`
+// Tarjeta de una máquina parada en el modo TV: tres líneas, sin abrir el detalle.
+function ParadaTV({ t }: { t: Ticket }) {
+  const u = t.ultima_bitacora
+  return (
+    <div className="bg-slate-50/60 rounded-xl px-3 py-2 border border-slate-100 min-w-0">
+      <div className="flex items-center gap-2 min-w-0">
+        <p className="font-semibold text-slate-800 text-sm truncate">{t.maquina_nombre}</p>
+        {t.asunto && (
+          <span className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded-full font-semibold ${claseAsunto(t.asunto)}`}>{t.asunto}</span>
+        )}
+        <span className="ml-auto shrink-0 inline-flex items-center gap-1 text-xs font-semibold bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full tabular-nums" title="Tiempo detenida">
+          <Clock size={11} /> {fmtDuracion(t.fecha)}
+        </span>
+      </div>
+      <p className="text-xs text-slate-600 truncate mt-0.5">
+        <span className="font-medium text-slate-700">{t.ticket}</span>
+        {t.motivo && <> · {t.motivo}</>}
+        {t.descripcion_problema && <span className="text-slate-500"> — {t.descripcion_problema}</span>}
+      </p>
+      <p className="text-xs truncate mt-0.5">
+        {u ? (
+          <>
+            <span className="font-semibold text-blue-800">{nombrePropio(u.mecanico_nombre) || 'Bitácora'}</span>
+            <span className="text-slate-400"> (hace {fmtDuracion(u.fecha)}): </span>
+            <span className="text-slate-600">{u.bitacora}</span>
+          </>
+        ) : (
+          <span className="text-amber-700 font-medium">
+            Sin atención registrada{t.operario_nombre ? ` · reportó ${nombrePropio(t.operario_nombre)}` : ''}
+          </span>
+        )}
+      </p>
+    </div>
+  )
 }
 
 // ── KPI Card (matches Reports.tsx aesthetic) ─────────────────────────────────
@@ -56,7 +84,8 @@ function KpiCard({
 export default function Dashboard({ kiosk = false }: { kiosk?: boolean } = {}) {
   const refreshMs = kiosk ? 60_000 : 300_000
   const { data: kpis } = useQuery({ queryKey: ['kpis'], queryFn: getKPIs, refetchInterval: refreshMs })
-  const { data: activos } = useQuery({ queryKey: ['tickets-activos'], queryFn: getTicketsActivos, refetchInterval: kiosk ? 30_000 : 60_000 })
+  const { data: activos } = useQuery<Ticket[]>({ queryKey: ['tickets-activos'], queryFn: getTicketsActivos, refetchInterval: kiosk ? 30_000 : 60_000 })
+  const [ticketSel, setTicketSel] = useState<Ticket | null>(null)
   const { data: disp } = useQuery({ queryKey: ['equipment-availability'], queryFn: getEquipmentAvailability, refetchInterval: refreshMs })
   const { data: efic } = useQuery({ queryKey: ['equipment-efficiency'], queryFn: getEquipmentEfficiency, refetchInterval: refreshMs })
   const { data: qual } = useQuery({ queryKey: ['equipment-quality'], queryFn: getEquipmentQuality, refetchInterval: refreshMs })
@@ -176,41 +205,66 @@ export default function Dashboard({ kiosk = false }: { kiosk?: boolean } = {}) {
                 {activos.length}
               </span>
             </div>
-            <div className={kiosk ? 'p-4 grid grid-cols-2 gap-2 overflow-hidden flex-1 min-h-0 content-start' : 'p-5 space-y-2'}>
-              {activos.map((t: { Id: number; maquina_nombre?: string; ticket: string; descripcion_problema?: string; fecha: string }) => (
-                <div
-                  key={t.Id}
-                  className="flex items-center justify-between bg-slate-50/60 hover:bg-rose-50/40 rounded-xl px-4 py-2.5 border border-slate-100 transition-colors gap-2"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-8 h-8 rounded-lg bg-rose-100 flex items-center justify-center flex-shrink-0">
+            {kiosk ? (
+              <div className="p-4 grid grid-cols-2 gap-2 overflow-hidden flex-1 min-h-0 content-start">
+                {activos.map(t => <ParadaTV key={t.Id} t={t} />)}
+              </div>
+            ) : (
+              <div className="p-5 grid grid-cols-1 xl:grid-cols-2 gap-3">
+                {activos.map(t => (
+                  <div
+                    key={t.Id}
+                    role="button"
+                    tabIndex={0}
+                    title="Ver detalle y bitácora"
+                    onClick={() => setTicketSel(t)}
+                    onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setTicketSel(t) } }}
+                    className="group flex gap-3 bg-slate-50/60 hover:bg-rose-50/40 hover:border-rose-200 rounded-xl px-4 py-3 border border-slate-100 transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 min-w-0"
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-rose-100 flex items-center justify-center flex-shrink-0 mt-0.5">
                       <Factory size={14} className="text-rose-600" />
                     </div>
-                    <div className="min-w-0">
-                      <p className="font-semibold text-slate-800 text-sm truncate">{t.maquina_nombre}</p>
-                      <p className="text-xs text-slate-500 truncate">
-                        <span className="font-medium text-slate-600">{t.ticket}:</span>{' '}
-                        {t.descripcion_problema || 'Sin descripción'}
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-800 text-sm truncate">{t.maquina_nombre}</p>
+                          <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                            <span className="text-[11px] font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">{t.ticket}</span>
+                            {t.asunto && (
+                              <span className={`text-[11px] px-2 py-0.5 rounded-full font-semibold ${claseAsunto(t.asunto)}`}>{t.asunto}</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex-shrink-0 flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold bg-amber-100 text-amber-700 px-2 py-1 rounded-full tabular-nums" title="Tiempo detenida">
+                            <Clock size={11} />
+                            {fmtDuracion(t.fecha)}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold bg-rose-100 text-rose-700 px-2.5 py-1 rounded-full">
+                            <span className="w-1.5 h-1.5 rounded-full bg-rose-600 animate-pulse" />
+                            Parada
+                          </span>
+                        </div>
+                      </div>
+                      <div className="mt-1.5">
+                        <ResumenTicket t={t} />
+                      </div>
+                      <p className="mt-1.5 text-right text-[11px] font-semibold text-slate-400 group-hover:text-blue-600 transition inline-flex items-center gap-0.5 w-full justify-end">
+                        Ver bitácora{t.bitacora_total ? ` (${t.bitacora_total})` : ''} <ChevronRight size={13} />
                       </p>
                     </div>
                   </div>
-                  <div className="flex-shrink-0 flex items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold bg-amber-100 text-amber-700 px-2 py-1 rounded-full tabular-nums" title="Tiempo detenida">
-                      <Clock size={11} />
-                      {fmtTiempoParada(t.fecha)}
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold bg-rose-100 text-rose-700 px-2.5 py-1 rounded-full">
-                      <span className="w-1.5 h-1.5 rounded-full bg-rose-600 animate-pulse" />
-                      Parada
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
       </div>
+
+      {!kiosk && ticketSel && (
+        <TicketDetalle ticketId={ticketSel.Id} inicial={ticketSel} onClose={() => setTicketSel(null)} />
+      )}
     </div>
   )
 }

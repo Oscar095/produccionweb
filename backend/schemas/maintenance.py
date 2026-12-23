@@ -3,6 +3,14 @@ from typing import Optional
 from pydantic import BaseModel, computed_field
 
 
+class BitacoraResumen(BaseModel):
+    """Última entrada de la bitácora de un ticket: qué se hizo, quién y cuándo."""
+    fecha: datetime
+    bitacora: str
+    mecanico_nombre: Optional[str] = None
+    Tipo: Optional[str] = None
+
+
 class SolicitudMantenimientoOut(BaseModel):
     Id: int
     fecha: datetime
@@ -16,8 +24,13 @@ class SolicitudMantenimientoOut(BaseModel):
     motivo: Optional[str] = None
     row_asunto: Optional[int] = None
     asunto: Optional[str] = None
+    row_operario: Optional[int] = None
+    operario_nombre: Optional[str] = None      # quien reportó el ticket
     row_mecanico: Optional[int] = None
+    mecanico_nombre: Optional[str] = None      # mecánico asignado (en AppSheet se llena al cerrar)
     fecha_solucion: Optional[datetime] = None
+    bitacora_total: int = 0
+    ultima_bitacora: Optional[BitacoraResumen] = None
 
     @computed_field
     @property
@@ -28,8 +41,9 @@ class SolicitudMantenimientoOut(BaseModel):
     @computed_field
     @property
     def horas_parada(self) -> Optional[float]:
-        """Horas de parada si ya hay fecha de solución."""
-        if self.fecha_solucion:
+        """Horas de parada si el ticket ya se cerró. AppSheet llena fecha_solucion al crear el
+        ticket, así que en uno "En proceso" no es el cierre y no cuenta."""
+        if self.fecha_solucion and self.row_estado != 1:
             delta = self.fecha_solucion - self.fecha
             return round(delta.total_seconds() / 3600, 1)
         return None
@@ -60,8 +74,11 @@ class BitacoraOut(BaseModel):
     bitacora: str
     observaciones: Optional[str] = None
     id_repuesto: Optional[int] = None
+    repuesto_nombre: Optional[str] = None
     cantidad: Optional[int] = None
     Tipo: Optional[str] = None
+    row_mecanico: Optional[int] = None
+    mecanico_nombre: Optional[str] = None
 
     model_config = {"from_attributes": True}
 

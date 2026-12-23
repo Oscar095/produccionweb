@@ -1,52 +1,23 @@
 import { useState, useRef, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { format } from 'date-fns'
-import {
-  getTickets, getTicket, createTicket, updateTicket,
-  getBitacora, createBitacora, getRepuestos, getCatalogos,
-} from '../api/maintenance'
+import { getTickets, createTicket, getCatalogos } from '../api/maintenance'
 import { getCenters, getOperarios } from '../api/production'
 import {
-  AlertTriangle, CheckCircle, XCircle, Clock, Plus, X, ChevronRight, ChevronDown,
-  Wrench, Activity, Timer, Gauge, Search, Factory, Calendar, ListChecks,
+  AlertTriangle, CheckCircle, Plus, X, ChevronRight, ChevronDown,
+  Wrench, Timer, Gauge, Search, Factory, Calendar,
 } from 'lucide-react'
 import Loading from '../components/Loading'
 import { CAPTURA_MANTENIMIENTO } from '../config/features'
+import TicketDetalle, { Field } from '../components/mantenimiento/TicketDetalle'
+import ResumenTicket from '../components/mantenimiento/ResumenTicket'
+import {
+  ESTADO_CONFIG, INPUT, TEXTAREA, claseAsunto, fmtDuracion,
+  type Operario, type Ticket,
+} from '../components/mantenimiento/comun'
 
-type Ticket = {
-  Id: number; fecha: string; ticket: string
-  maquina_nombre?: string; estado_descripcion?: string
-  descripcion_problema?: string; motivo?: string; asunto?: string
-  row_estado?: number; fecha_solucion?: string; horas_parada?: number
-  row_maquina?: number; row_motivo?: number; row_asunto?: number; row_mecanico?: number
-}
-type BitacoraEntry = {
-  Id: number; fecha: string; bitacora: string; observaciones?: string
-  Tipo?: string; id_repuesto?: number; cantidad?: number
-}
-type Repuesto = { Id: number; item: string; existencia?: number; costo_unitario?: number }
 type Catalogo = { Id: number; asunto?: string; motivo?: string; estado?: string }
 type Maquina = { Id: number; nombre: string }
-type Operario = { Id: number; nombre_operario: string }
-
-const ESTADO_CONFIG: Record<number, { label: string; color: string; Icon: React.ElementType }> = {
-  1: { label: 'En proceso',  color: 'bg-rose-100 text-rose-700',       Icon: AlertTriangle },
-  2: { label: 'Solucionado', color: 'bg-emerald-100 text-emerald-700', Icon: CheckCircle },
-  3: { label: 'Cancelado',   color: 'bg-slate-100 text-slate-500',     Icon: XCircle },
-}
-
-const INPUT = 'w-full border border-slate-200 rounded-xl px-3 py-2 text-sm text-slate-700 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white shadow-sm'
-const SELECT = `${INPUT} bg-white`
-const TEXTAREA = `${INPUT} resize-none`
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="space-y-1">
-      <label className="text-xs font-semibold text-slate-500 uppercase tracking-wide">{label}</label>
-      {children}
-    </div>
-  )
-}
 
 // ── KPI Card ─────────────────────────────────────────────────────────────────
 function KpiCard({
@@ -142,383 +113,6 @@ function SearchableSelect({ value, onChange, options, placeholder = 'Seleccionar
           </div>
         </div>
       )}
-    </div>
-  )
-}
-
-// ─── Modal: Detalle del Ticket + Bitácora ────────────────────────────────────
-function TicketModal({ ticketId, onClose }: { ticketId: number; onClose: () => void }) {
-  const qc = useQueryClient()
-  const [addingEntry, setAddingEntry] = useState(false)
-  const [repSearch, setRepSearch] = useState('')
-  const [entryForm, setEntryForm] = useState({
-    fecha: format(new Date(), "yyyy-MM-dd'T'HH:mm"),
-    row_mecanico: '',
-    bitacora: '',
-    observaciones: '',
-    Tipo: '',
-    id_repuesto: '',
-    cantidad: '',
-  })
-  const [updatingEstado, setUpdatingEstado] = useState(false)
-  const [nuevoEstado, setNuevoEstado] = useState('')
-  const [fechaSolucion, setFechaSolucion] = useState('')
-
-  const { data: ticket, isLoading } = useQuery<Ticket>({
-    queryKey: ['ticket', ticketId],
-    queryFn: () => getTicket(ticketId),
-  })
-  const { data: bitacoras = [] } = useQuery<BitacoraEntry[]>({
-    queryKey: ['bitacora', ticketId],
-    queryFn: () => getBitacora(ticketId),
-  })
-  const { data: repuestos = [] } = useQuery<Repuesto[]>({
-    queryKey: ['repuestos', repSearch],
-    queryFn: () => getRepuestos(repSearch || undefined),
-    enabled: repSearch.length >= 2,
-  })
-  const { data: operariosModal = [] } = useQuery<Operario[]>({
-    queryKey: ['mecanicos'],
-    queryFn: () => getOperarios({ mecanicos_only: true }),
-  })
-
-  const mutBitacora = useMutation({
-    mutationFn: (data: unknown) => createBitacora(ticketId, data),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['bitacora', ticketId] })
-      setAddingEntry(false)
-      setEntryForm({ fecha: format(new Date(), "yyyy-MM-dd'T'HH:mm"), row_mecanico: '', bitacora: '', observaciones: '', Tipo: '', id_repuesto: '', cantidad: '' })
-      setRepSearch('')
-    },
-  })
-
-  const mutUpdate = useMutation({
-    mutationFn: (data: unknown) => updateTicket(ticketId, data),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['ticket', ticketId] })
-      qc.invalidateQueries({ queryKey: ['tickets'] })
-      setUpdatingEstado(false)
-    },
-  })
-
-  const hasEnPruebas = bitacoras.some(b => b.Tipo === 'En Pruebas')
-  const hasResult    = bitacoras.some(b => b.Tipo === 'Pruebas Aprobadas' || b.Tipo === 'Pruebas Rechazadas')
-
-  const QUICK_ACTIONS = [
-    {
-      tipo: 'En Pruebas',
-      label: 'En Pruebas',
-      desc: 'Máquina en pruebas de funcionamiento',
-      enabled: !hasEnPruebas && !hasResult,
-      color: 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100 disabled:opacity-40',
-    },
-    {
-      tipo: 'Pruebas Aprobadas',
-      label: 'Pruebas Aprobadas',
-      desc: 'Pruebas aprobadas. Máquina lista para producción',
-      enabled: hasEnPruebas && !hasResult,
-      color: 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100 disabled:opacity-40',
-    },
-    {
-      tipo: 'Pruebas Rechazadas',
-      label: 'Pruebas Rechazadas',
-      desc: 'Pruebas rechazadas. Máquina requiere intervención adicional',
-      enabled: hasEnPruebas && !hasResult,
-      color: 'bg-rose-50 border-rose-200 text-rose-800 hover:bg-rose-100 disabled:opacity-40',
-    },
-  ]
-
-  const handleQuickAction = (tipo: string, desc: string) => {
-    setEntryForm(f => ({
-      ...f,
-      Tipo: tipo,
-      bitacora: desc,
-      fecha: format(new Date(), "yyyy-MM-dd'T'HH:mm"),
-      row_mecanico: '',
-      observaciones: '',
-      id_repuesto: '',
-      cantidad: '',
-    }))
-    setAddingEntry(true)
-  }
-
-  const setEF = (k: string, v: string) => setEntryForm(f => ({ ...f, [k]: v }))
-
-  const handleAddEntry = () => {
-    mutBitacora.mutate({
-      fecha: entryForm.fecha,
-      row_mecanico: Number(entryForm.row_mecanico),
-      bitacora: entryForm.bitacora,
-      observaciones: entryForm.observaciones || undefined,
-      Tipo: entryForm.Tipo || undefined,
-      id_repuesto: entryForm.id_repuesto ? Number(entryForm.id_repuesto) : undefined,
-      cantidad: entryForm.cantidad ? Number(entryForm.cantidad) : undefined,
-    })
-  }
-
-  const handleUpdateEstado = () => {
-    const payload: Record<string, unknown> = { row_estado: Number(nuevoEstado) }
-    if (fechaSolucion) payload.fecha_solucion = fechaSolucion
-    mutUpdate.mutate(payload)
-  }
-
-  if (isLoading || !ticket) {
-    return (
-      <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50">
-        <div className="bg-white rounded-2xl px-12 py-10 min-w-[320px] shadow-2xl">
-          <Loading label="Cargando ticket..." fullPanel={false} />
-        </div>
-      </div>
-    )
-  }
-
-  const cfg = ESTADO_CONFIG[ticket.row_estado ?? 1]
-
-  return (
-    <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-end z-50">
-      <div className="bg-slate-50 h-full w-full max-w-full md:max-w-xl flex flex-col shadow-2xl overflow-hidden">
-        {/* Hero Header */}
-        <div className="bg-gradient-to-br from-slate-800 via-blue-900 to-blue-800 px-6 pt-5 pb-5">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 mb-1">
-                <Wrench size={14} className="text-blue-300" />
-                <span className="text-blue-300 text-xs font-medium uppercase tracking-widest">Ticket</span>
-              </div>
-              <h3 className="text-xl font-bold text-white truncate">{ticket.ticket}</h3>
-              <p className="text-sm text-blue-200 truncate">{ticket.maquina_nombre}</p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <span className={`text-xs px-3 py-1 rounded-full font-bold inline-flex items-center gap-1 ${cfg.color}`}>
-                <cfg.Icon size={12} /> {cfg.label}
-              </span>
-              <button onClick={onClose} className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/20 transition">
-                <X size={18} />
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="flex-1 overflow-y-auto px-6 -mt-3 pb-6 space-y-4">
-          {/* Info del ticket */}
-          <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-3">
-            <div className="flex items-center gap-2">
-              <ListChecks size={15} className="text-slate-400" />
-              <span className="text-sm font-semibold text-slate-600 uppercase tracking-wide">Detalle</span>
-            </div>
-            <div className="grid grid-cols-2 gap-3 text-sm">
-              <div>
-                <p className="text-xs font-medium text-slate-400 uppercase tracking-wide">Apertura</p>
-                <p className="text-slate-700 font-medium">{format(new Date(ticket.fecha), 'dd/MM/yyyy HH:mm')}</p>
-              </div>
-              {ticket.fecha_solucion && (
-                <div>
-                  <p className="text-xs font-medium text-slate-400 uppercase tracking-wide">Cierre</p>
-                  <p className="text-emerald-700 font-medium">{format(new Date(ticket.fecha_solucion), 'dd/MM/yyyy HH:mm')}</p>
-                </div>
-              )}
-              {ticket.asunto && (
-                <div>
-                  <p className="text-xs font-medium text-slate-400 uppercase tracking-wide">Asunto</p>
-                  <p className="text-slate-700">{ticket.asunto}</p>
-                </div>
-              )}
-              {ticket.motivo && (
-                <div>
-                  <p className="text-xs font-medium text-slate-400 uppercase tracking-wide">Motivo</p>
-                  <p className="text-slate-700">{ticket.motivo}</p>
-                </div>
-              )}
-            </div>
-            {ticket.descripcion_problema && (
-              <div className="mt-2 pt-3 border-t border-slate-100">
-                <p className="text-xs font-medium text-slate-400 uppercase tracking-wide mb-1">Descripción</p>
-                <p className="text-sm text-slate-600">{ticket.descripcion_problema}</p>
-              </div>
-            )}
-          </div>
-
-          {/* Actualizar estado */}
-          {CAPTURA_MANTENIMIENTO && ticket.row_estado === 1 && (
-            <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
-              {!updatingEstado ? (
-                <button onClick={() => { setUpdatingEstado(true); setNuevoEstado('2') }}
-                  className="text-sm text-blue-600 hover:text-blue-700 font-semibold inline-flex items-center gap-2">
-                  <CheckCircle size={15} /> Cambiar estado del ticket
-                </button>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2 mb-1">
-                    <Activity size={15} className="text-slate-400" />
-                    <span className="text-sm font-semibold text-slate-600 uppercase tracking-wide">Actualizar estado</span>
-                  </div>
-                  <Field label="Nuevo estado">
-                    <select className={SELECT} value={nuevoEstado} onChange={e => setNuevoEstado(e.target.value)}>
-                      <option value="2">Solucionado</option>
-                      <option value="3">Cancelado</option>
-                    </select>
-                  </Field>
-                  {nuevoEstado === '2' && (
-                    <Field label="Fecha de solución">
-                      <input type="datetime-local" className={INPUT} value={fechaSolucion}
-                        onChange={e => setFechaSolucion(e.target.value)} />
-                    </Field>
-                  )}
-                  <div className="flex gap-2 pt-1">
-                    <button onClick={handleUpdateEstado} disabled={mutUpdate.isPending}
-                      className="px-4 py-2 bg-blue-600 text-white rounded-xl text-sm font-medium hover:bg-blue-700 disabled:opacity-50 shadow-sm transition">
-                      {mutUpdate.isPending ? 'Guardando...' : 'Confirmar'}
-                    </button>
-                    <button onClick={() => setUpdatingEstado(false)}
-                      className="px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl text-sm font-medium hover:bg-slate-50 transition">
-                      Cancelar
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Bitácora timeline */}
-          <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ListChecks size={15} className="text-slate-400" />
-                <span className="text-sm font-semibold text-slate-600 uppercase tracking-wide">Bitácora ({bitacoras.length})</span>
-              </div>
-              {CAPTURA_MANTENIMIENTO && (
-                <button onClick={() => setAddingEntry(v => !v)}
-                  className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700 font-semibold">
-                  <Plus size={14} /> Agregar entrada
-                </button>
-              )}
-            </div>
-
-            {/* Botones de flujo de pruebas */}
-            {CAPTURA_MANTENIMIENTO && <div className="flex gap-2 flex-wrap">
-              {QUICK_ACTIONS.map(action => (
-                <button
-                  key={action.tipo}
-                  disabled={!action.enabled}
-                  onClick={() => handleQuickAction(action.tipo, action.desc)}
-                  className={`text-xs px-3 py-1.5 rounded-full border font-bold transition ${action.color}`}
-                >
-                  {action.label}
-                </button>
-              ))}
-            </div>}
-
-            {/* Formulario nueva entrada */}
-            {CAPTURA_MANTENIMIENTO && addingEntry && (
-              <div className="border border-blue-100 rounded-2xl p-4 space-y-3 bg-blue-50/60">
-                <div className="grid grid-cols-2 gap-3">
-                  <Field label="Fecha">
-                    <input type="datetime-local" className={INPUT} value={entryForm.fecha}
-                      onChange={e => setEF('fecha', e.target.value)} />
-                  </Field>
-                  <Field label="Tipo">
-                    <select className={SELECT} value={entryForm.Tipo} onChange={e => setEF('Tipo', e.target.value)}>
-                      <option value="">Actividad</option>
-                      <option value="En Pruebas">En Pruebas</option>
-                      <option value="Pruebas Aprobadas">Pruebas Aprobadas</option>
-                      <option value="Pruebas Rechazadas">Pruebas Rechazadas</option>
-                      <option value="Repuesto Usado">Repuesto Usado</option>
-                    </select>
-                  </Field>
-                </div>
-                <Field label="Mecánico *">
-                  <select className={SELECT} value={entryForm.row_mecanico}
-                    onChange={e => setEF('row_mecanico', e.target.value)}>
-                    <option value="">Seleccionar mecánico...</option>
-                    {operariosModal.map(o => (
-                      <option key={o.Id} value={o.Id}>{o.nombre_operario}</option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Descripción *">
-                  <textarea rows={2} className={TEXTAREA} value={entryForm.bitacora}
-                    onChange={e => setEF('bitacora', e.target.value)} />
-                </Field>
-                <Field label="Observaciones">
-                  <textarea rows={2} className={TEXTAREA} value={entryForm.observaciones}
-                    onChange={e => setEF('observaciones', e.target.value)} />
-                </Field>
-                <Field label="Buscar repuesto">
-                  <input className={INPUT} placeholder="Escriba al menos 2 caracteres..."
-                    value={repSearch} onChange={e => setRepSearch(e.target.value)} />
-                </Field>
-                {repuestos.length > 0 && (
-                  <Field label="Repuesto">
-                    <select className={SELECT} value={entryForm.id_repuesto}
-                      onChange={e => setEF('id_repuesto', e.target.value)}>
-                      <option value="">Sin repuesto</option>
-                      {repuestos.map(r => (
-                        <option key={r.Id} value={r.Id}>
-                          {r.item} {r.existencia != null ? `(stock: ${r.existencia})` : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                )}
-                {entryForm.id_repuesto && (
-                  <Field label="Cantidad usada">
-                    <input type="number" min="1" className={INPUT} value={entryForm.cantidad}
-                      onChange={e => setEF('cantidad', e.target.value)} />
-                  </Field>
-                )}
-                <div className="flex gap-2">
-                  <button onClick={handleAddEntry}
-                    disabled={mutBitacora.isPending || !entryForm.bitacora || !entryForm.row_mecanico}
-                    className="px-4 py-2 bg-blue-600 text-white rounded-xl text-sm font-medium hover:bg-blue-700 disabled:opacity-50 shadow-sm transition">
-                    {mutBitacora.isPending ? 'Guardando...' : 'Agregar'}
-                  </button>
-                  <button onClick={() => setAddingEntry(false)}
-                    className="px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl text-sm font-medium hover:bg-slate-50 transition">
-                    Cancelar
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Timeline */}
-            <div className="space-y-1">
-              {bitacoras.map((b, idx) => (
-                <div key={b.Id} className="flex gap-3">
-                  <div className="flex flex-col items-center">
-                    <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center shrink-0 border-2 border-white shadow-sm">
-                      <Clock size={13} className="text-blue-600" />
-                    </div>
-                    {idx < bitacoras.length - 1 && <div className="w-0.5 flex-1 bg-slate-200 my-1" />}
-                  </div>
-                  <div className="flex-1 pb-4">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-xs text-slate-500 font-mono font-medium">
-                        {format(new Date(b.fecha), 'dd/MM HH:mm')}
-                      </span>
-                      {b.Tipo && (
-                        <span className="text-[10px] px-2 py-0.5 bg-amber-100 text-amber-700 rounded-full font-bold uppercase tracking-wide">
-                          {b.Tipo}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-sm text-slate-700 mt-0.5 font-medium">{b.bitacora}</p>
-                    {b.observaciones && <p className="text-xs text-slate-500 mt-0.5">{b.observaciones}</p>}
-                    {b.cantidad != null && (
-                      <p className="text-xs text-blue-600 mt-1 font-medium">Repuesto: {b.cantidad} unidades usadas</p>
-                    )}
-                  </div>
-                </div>
-              ))}
-              {bitacoras.length === 0 && (
-                <div className="text-center py-6">
-                  <ListChecks size={28} className="mx-auto text-slate-200 mb-2" />
-                  <p className="text-sm text-slate-400 font-medium">Sin entradas en bitácora</p>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
   )
 }
@@ -780,51 +374,57 @@ export default function Maintenance() {
           <div className="space-y-3">
             {tickets.map(t => {
               const cfg = ESTADO_CONFIG[t.row_estado ?? 0] ?? ESTADO_CONFIG[1]
+              const activa = t.row_estado === 1
               return (
                 <div key={t.Id}
+                  role="button"
+                  tabIndex={0}
+                  title="Ver detalle y bitácora"
                   onClick={() => setSelectedTicketId(t.Id)}
-                  className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 hover:border-blue-200 hover:shadow-md hover:bg-blue-50/20 transition cursor-pointer group">
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedTicketId(t.Id) } }}
+                  className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 hover:border-blue-200 hover:shadow-md hover:bg-blue-50/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 transition cursor-pointer group">
                   <div className="flex items-start justify-between gap-4">
                     <div className="flex items-start gap-3 flex-1 min-w-0">
                       <div className="w-10 h-10 rounded-xl bg-blue-100 flex items-center justify-center flex-shrink-0">
                         <Factory size={18} className="text-blue-600" />
                       </div>
                       <div className="flex-1 min-w-0">
-                        <p className="text-sm font-bold text-slate-800">{t.maquina_nombre}</p>
-                        {t.descripcion_problema && (
-                          <p className="text-sm text-slate-600 mt-0.5 line-clamp-2">{t.descripcion_problema}</p>
-                        )}
-                        <div className="flex items-center gap-2 mt-2 flex-wrap">
+                        <div className="flex items-center gap-2 flex-wrap mb-1">
+                          <p className="text-sm font-bold text-slate-800">{t.maquina_nombre}</p>
                           <span className="text-xs font-semibold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full">
                             {t.ticket}
                           </span>
-                          <span className={`inline-flex px-3 py-1 text-xs font-bold rounded-full items-center gap-1 ${cfg.color}`}>
+                          <span className={`inline-flex px-2.5 py-0.5 text-xs font-bold rounded-full items-center gap-1 ${cfg.color}`}>
                             <cfg.Icon size={12} /> {cfg.label}
                           </span>
                           {t.asunto && (
-                            <span className="text-xs text-slate-500 font-medium">{t.asunto}</span>
+                            <span className={`text-xs px-2.5 py-0.5 rounded-full font-semibold ${claseAsunto(t.asunto)}`}>{t.asunto}</span>
                           )}
                         </div>
+                        <ResumenTicket t={t} />
                       </div>
                     </div>
-                    <div className="text-right text-xs text-slate-500 shrink-0 space-y-1.5">
-                      <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-slate-50 rounded-lg border border-slate-100">
+                    <div className="text-right text-xs text-slate-500 shrink-0 flex flex-col items-end gap-1.5">
+                      <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-slate-50 rounded-lg border border-slate-100" title="Apertura">
                         <Calendar size={12} className="text-slate-400" />
                         <span className="font-medium">{format(new Date(t.fecha), 'dd/MM/yyyy HH:mm')}</span>
                       </div>
-                      {t.fecha_solucion && (
-                        <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-emerald-50 rounded-lg border border-emerald-100 text-emerald-700">
+                      {!activa && t.fecha_solucion && (
+                        <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-emerald-50 rounded-lg border border-emerald-100 text-emerald-700" title="Cierre">
                           <CheckCircle size={12} />
                           <span className="font-medium">{format(new Date(t.fecha_solucion), 'dd/MM HH:mm')}</span>
                         </div>
                       )}
-                      {t.horas_parada != null && (
-                        <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-amber-50 rounded-lg border border-amber-100 text-amber-700">
+                      {(t.fecha_solucion || activa) && (
+                        <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-amber-50 rounded-lg border border-amber-100 text-amber-700"
+                          title={activa ? 'Tiempo parada hasta ahora' : 'Tiempo parada'}>
                           <Timer size={12} />
-                          <span className="font-bold">{t.horas_parada}h parada</span>
+                          <span className="font-bold">{activa ? `Lleva ${fmtDuracion(t.fecha)}` : fmtDuracion(t.fecha, t.fecha_solucion)}</span>
                         </div>
                       )}
-                      <ChevronRight size={16} className="ml-auto text-slate-300 group-hover:text-blue-500 transition" />
+                      <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-slate-400 group-hover:text-blue-600 transition">
+                        Ver bitácora{t.bitacora_total ? ` (${t.bitacora_total})` : ''} <ChevronRight size={14} />
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -863,7 +463,11 @@ export default function Maintenance() {
       </div>
 
       {selectedTicketId != null && (
-        <TicketModal ticketId={selectedTicketId} onClose={() => setSelectedTicketId(null)} />
+        <TicketDetalle
+          ticketId={selectedTicketId}
+          inicial={tickets.find(t => t.Id === selectedTicketId)}
+          onClose={() => setSelectedTicketId(null)}
+        />
       )}
       {CAPTURA_MANTENIMIENTO && showNuevo && <NuevoTicketModal onClose={() => setShowNuevo(false)} />}
     </div>
